@@ -18,7 +18,7 @@ from alpaca.trading.requests import GetOptionContractsRequest
 load_dotenv()
 
 st.set_page_config(
-    page_title="Alpaca Unusual Options Scanner",
+    page_title="Unusual Options Scanner",
     page_icon="📊",
     layout="wide",
 )
@@ -184,7 +184,21 @@ def detect_institutional_move(
         flag = "NO"
         reason = "Below institutional size/skew/ask threshold"
 
-    top_cols = [c for c in ["symbol", "side", "strike", "expiry", "day_volume", "open_interest", "vol_oi", "notional", "aggressor"] if c in inst_df.columns]
+    top_cols = [
+        c
+        for c in [
+            "symbol",
+            "side",
+            "strike",
+            "expiry",
+            "day_volume",
+            "open_interest",
+            "vol_oi",
+            "notional",
+            "aggressor",
+        ]
+        if c in inst_df.columns
+    ]
     top_df = inst_df.sort_values("notional", ascending=False)[top_cols].head(5)
 
     return {
@@ -361,7 +375,7 @@ def scan_unusual_options_alpaca(
 
 
 # --- UI Layout ---
-st.title("📊 Alpaca Unusual Options Scanner")
+st.title("📊 Unusual Options Scanner")
 
 env_key, env_secret = get_credentials()
 
@@ -412,8 +426,8 @@ with st.sidebar:
     )
 
     with st.expander("API Credentials", expanded=not (env_key and env_secret)):
-        api_key = st.text_input("Alpaca API Key", value=env_key, type="password")
-        secret_key = st.text_input("Alpaca Secret Key", value=env_secret, type="password")
+        api_key = st.text_input("API Key", value=env_key, type="password")
+        secret_key = st.text_input("Secret Key", value=env_secret, type="password")
 
     run_btn = st.button("Run Scan", type="primary", use_container_width=True)
     if st.button("Clear Cache / Reset", use_container_width=True):
@@ -424,11 +438,11 @@ with st.sidebar:
 
 if run_btn:
     if not api_key or not secret_key:
-        st.error("Please provide your Alpaca API Key and Secret Key in the sidebar or `.env` file.")
+        st.error("Please provide your API Key and Secret Key in the sidebar or `.env` file.")
     elif not ticker:
         st.error("Please enter a valid underlying ticker.")
     else:
-        with st.spinner(f"Scanning {ticker} options chain on Alpaca..."):
+        with st.spinner(f"Scanning {ticker} options chain..."):
             try:
                 results, spot = scan_unusual_options_alpaca(
                     api_key=api_key,
