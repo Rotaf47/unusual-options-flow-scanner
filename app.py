@@ -1,6 +1,7 @@
 import os
 from datetime import date, timedelta
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -277,17 +278,59 @@ with tab_table:
     )
 
 with tab_charts:
+    side_colors = alt.Scale(domain=["CALL", "PUT"], range=["#22c55e", "#ef4444"])
+
     c1, c2 = st.columns(2)
     with c1:
         st.caption("Est. Notional by Side")
-        side_df = results.groupby("side", as_index=True)["notional"].sum()
-        st.bar_chart(side_df)
+        side_df = (
+            results.groupby("side", as_index=False)["notional"]
+            .sum()
+            .sort_values("side")
+        )
+        side_chart = (
+            alt.Chart(side_df)
+            .mark_bar()
+            .encode(
+                x=alt.X("side:N", title="Side", axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("notional:Q", title="Est. Notional ($)", axis=alt.Axis(format="$,.0f")),
+                color=alt.Color("side:N", scale=side_colors, legend=None),
+                tooltip=[
+                    alt.Tooltip("side:N", title="Side"),
+                    alt.Tooltip("notional:Q", title="Est. Notional", format="$,.0f"),
+                ],
+            )
+            .properties(height=320)
+        )
+        st.altair_chart(side_chart, use_container_width=True)
+
     with c2:
         st.caption("Top 15 Strikes by Est. Notional")
-        strike_df = (
-            results.groupby("strike", as_index=True)["notional"]
+        top_strikes = (
+            results.groupby("strike")["notional"]
             .sum()
             .sort_values(ascending=False)
             .head(15)
+            .index
         )
-        st.bar_chart(strike_df)
+        strike_df = (
+            results[results["strike"].isin(top_strikes)]
+            .groupby(["strike", "side"], as_index=False)["notional"]
+            .sum()
+        )
+        strike_chart = (
+            alt.Chart(strike_df)
+            .mark_bar()
+            .encode(
+                x=alt.X("strike:O", title="Strike ($)", sort=alt.Sort(order="ascending")),
+                y=alt.Y("notional:Q", title="Est. Notional ($)", axis=alt.Axis(format="$,.0f")),
+                color=alt.Color("side:N", scale=side_colors, title="Side"),
+                tooltip=[
+                    alt.Tooltip("strike:O", title="Strike ($)"),
+                    alt.Tooltip("side:N", title="Side"),
+                    alt.Tooltip("notional:Q", title="Est. Notional", format="$,.0f"),
+                ],
+            )
+            .properties(height=320)
+        )
+        st.altair_chart(strike_chart, use_container_width=True)
