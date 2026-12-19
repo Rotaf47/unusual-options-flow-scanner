@@ -2,6 +2,7 @@ import os
 from datetime import date, timedelta
 
 import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -32,6 +33,16 @@ def get_credentials() -> tuple[str, str]:
     if not secret_key and "ALPACA_SECRET_KEY" in st.secrets:
         secret_key = st.secrets["ALPACA_SECRET_KEY"]
     return api_key, secret_key
+
+
+def classify_quote_quality(row: pd.Series) -> str:
+    if row["bid"] <= 0 or row["ask"] <= 0 or row["mid"] <= 0:
+        return "NO_QUOTE"
+    if row["spread_pct"] <= 15:
+        return "TIGHT"
+    if row["spread_pct"] <= 40:
+        return "MODERATE"
+    return "WIDE"
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -147,11 +158,23 @@ def scan_unusual_options_alpaca(
                     vol_map[sym] = int(bar_list[-1].volume)
 
     df["day_volume"] = df["symbol"].map(vol_map).fillna(0).astype(int)
-    df["mid"] = (df["bid"] + df["ask"]) / 2
-    df["price_ref"] = df["mid"].where(df["mid"] > 0, df["last_price"])
+    has_both_quotes = (df["bid"] > 0) & (df["ask"] > 0)
+    df["mid"] = np.where(has_both_quotes, (df["bid"] + df["ask"]) / 2.0, 0.0)
+    df["spread_pct"] = np.where(
+        df["mid"] > 0, (df["ask"] - df["bid"]) / df["mid"] * 100.0, np.nan
+    )
+    df["quote_quality"] = df.apply(classify_quote_quality, axis=1)
+
+    df["price_ref"] = np.where(df["mid"] > 0, df["mid"], df["last_price"])
     df["vol_oi"] = df["day_volume"] / df["open_interest"].replace(0, pd.NA)
-    df["notional"] = df["day_volume"] * df["price_ref"] * 100
-    df["moneyness_pct"] = (df["strike"] - spot) / spot * 100
+    df["notional"] = df["day_volume"] * df["price_ref"] * 100.0
+    df["notional_last"] = df["day_volume"] * df["last_price"] * 100.0
+    df["moneyness_pct"] = (df["strike"] - spot) / spot * 100.0
+    df["regime"] = np.where(
+        df["delta"].abs() > 0.80,
+        "DEEP_ITM",
+        np.where(df["moneyness_pct"].abs() <= 2.5, "NEAR_ATM", "OTM"),
+    )
 
     filtered = df[
         (df["day_volume"] >= min_volume) & (df["vol_oi"] >= min_vol_oi)
@@ -161,15 +184,19 @@ def scan_unusual_options_alpaca(
         "symbol",
         "expiry",
         "side",
+        "regime",
         "strike",
         "moneyness_pct",
         "last_price",
         "bid",
         "ask",
+        "spread_pct",
+        "quote_quality",
         "day_volume",
         "open_interest",
         "vol_oi",
         "notional",
+        "notional_last",
         "iv",
         "delta",
         "aggressor",
@@ -190,6 +217,25 @@ with st.sidebar:
     min_volume = st.number_input("Min Daily Volume", min_value=1, value=100, step=50)
     min_vol_oi = st.number_input("Min Vol / OI Ratio", min_value=0.1, value=1.5, step=0.25)
     paper = st.toggle("Use Paper Trading Endpoint", value=True)
+
+    st.divider()
+    st.header("Clarity Filters")
+    filter_deep_itm = st.toggle("Exclude Deep ITM (Stock Replacement)", value=True)
+    max_delta_abs = st.slider(
+        "Max |Delta| (when excluding Deep ITM)",
+        min_value=0.50,
+        max_value=0.99,
+        value=0.80,
+        step=0.05,
+        disabled=not filter_deep_itm,
+    )
+    max_spread_pct = st.slider(
+        "Max Bid/Ask Spread % (0 = no limit)",
+        min_value=0,
+        max_value=150,
+        value=0,
+        step=5,
+    )
 
     with st.expander("API Credentials", expanded=not (env_key and env_secret)):
         api_key = st.text_input("Alpaca API Key", value=env_key, type="password")
@@ -228,33 +274,67 @@ if "scan_results" not in st.session_state:
     st.info("Configure your filters in the sidebar and click **Run Scan** to pull unusual options activity.")
     st.stop()
 
-results: pd.DataFrame = st.session_state["scan_results"]
+raw_results: pd.DataFrame = st.session_state["scan_results"]
 meta = st.session_state["scan_meta"]
 
 st.subheader(f"{meta['ticker']}  •  Spot: ${meta['spot']:,.2f}")
 
-if results.empty:
+if raw_results.empty:
     st.warning("No contracts matched your filter criteria. Try lowering Min Volume or Min Vol/OI.")
     st.stop()
 
-# Summary Metrics
-total_notional = results["notional"].sum()
-call_notional = results.loc[results["side"] == "CALL", "notional"].sum()
-put_notional = results.loc[results["side"] == "PUT", "notional"].sum()
-ask_hits = int((results["aggressor"] == "AT_OR_ABOVE_ASK").sum())
+# Apply post-scan clarity filters
+view_df = raw_results.copy()
+if filter_deep_itm:
+    view_df = view_df[view_df["delta"].isna() | (view_df["delta"].abs() <= max_delta_abs)]
+if max_spread_pct > 0:
+    view_df = view_df[view_df["spread_pct"].notna() & (view_df["spread_pct"] <= max_spread_pct)]
 
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Flagged Contracts", len(results))
-m2.metric("Total Est. Notional", f"${total_notional:,.0f}")
+if view_df.empty:
+    st.warning(
+        f"All {len(raw_results)} flagged contracts were filtered out by your Delta/Spread limits. "
+        "Toggle off Deep ITM exclusion or raise Max Spread %."
+    )
+    st.stop()
+
+# Summary Metrics & Flow Bias
+total_notional = view_df["notional"].sum()
+call_notional = view_df.loc[view_df["side"] == "CALL", "notional"].sum()
+put_notional = view_df.loc[view_df["side"] == "PUT", "notional"].sum()
+ask_call_notional = view_df.loc[
+    (view_df["side"] == "CALL") & (view_df["aggressor"] == "AT_OR_ABOVE_ASK"), "notional"
+].sum()
+ask_put_notional = view_df.loc[
+    (view_df["side"] == "PUT") & (view_df["aggressor"] == "AT_OR_ABOVE_ASK"), "notional"
+].sum()
+pcr_notional = (put_notional / call_notional) if call_notional > 0 else np.nan
+ask_hits = int((view_df["aggressor"] == "AT_OR_ABOVE_ASK").sum())
+
+if call_notional > put_notional * 1.35 and ask_call_notional >= ask_put_notional:
+    bias = "BULLISH LEAN"
+elif put_notional > call_notional * 1.35 and ask_put_notional >= ask_call_notional:
+    bias = "BEARISH LEAN"
+else:
+    bias = "MIXED / UNCLEAR"
+
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric("Flagged Contracts", f"{len(view_df)} / {len(raw_results)}")
+m2.metric("Filtered Notional", f"${total_notional:,.0f}")
 m3.metric("Call / Put Notional", f"${call_notional:,.0f} / ${put_notional:,.0f}")
-m4.metric("Ask-Side Prints", ask_hits)
+m4.metric("Put/Call Notional", f"{pcr_notional:.2f}x" if pd.notna(pcr_notional) else "N/A")
+m5.metric("Flow Bias (Ask Hits)", f"{bias} ({ask_hits})")
+
+st.caption(
+    "Note: Scanners cannot distinguish buy-to-open from sell-to-open or single-leg bets from spreads. "
+    f"Ask-side notional: Calls ${ask_call_notional:,.0f} vs. Puts ${ask_put_notional:,.0f}."
+)
 
 # Tabs
 tab_table, tab_charts = st.tabs(["Flow Table", "Charts"])
 
 with tab_table:
     st.dataframe(
-        results,
+        view_df,
         use_container_width=True,
         hide_index=True,
         column_config={
@@ -263,15 +343,17 @@ with tab_table:
             "last_price": st.column_config.NumberColumn("Last", format="$%.2f"),
             "bid": st.column_config.NumberColumn("Bid", format="$%.2f"),
             "ask": st.column_config.NumberColumn("Ask", format="$%.2f"),
+            "spread_pct": st.column_config.NumberColumn("Spread %", format="%.1f%%"),
             "vol_oi": st.column_config.NumberColumn("Vol/OI", format="%.2f"),
-            "notional": st.column_config.NumberColumn("Est. Notional", format="$%.0f"),
+            "notional": st.column_config.NumberColumn("Est. Notional (Mid)", format="$%.0f"),
+            "notional_last": st.column_config.NumberColumn("Est. Notional (Last)", format="$%.0f"),
             "iv": st.column_config.NumberColumn("IV", format="%.2%"),
             "delta": st.column_config.NumberColumn("Delta", format="%.3f"),
         },
     )
-    csv = results.to_csv(index=False).encode("utf-8")
+    csv = view_df.to_csv(index=False).encode("utf-8")
     st.download_button(
-        label="Download CSV",
+        label="Download Filtered CSV",
         data=csv,
         file_name=f"{meta['ticker']}_unusual_options_{date.today().isoformat()}.csv",
         mime="text/csv",
@@ -284,7 +366,7 @@ with tab_charts:
     with c1:
         st.caption("Est. Notional by Side")
         side_df = (
-            results.groupby("side", as_index=False)["notional"]
+            view_df.groupby("side", as_index=False)["notional"]
             .sum()
             .sort_values("side")
         )
@@ -307,14 +389,14 @@ with tab_charts:
     with c2:
         st.caption("Top 15 Strikes by Est. Notional")
         top_strikes = (
-            results.groupby("strike")["notional"]
+            view_df.groupby("strike")["notional"]
             .sum()
             .sort_values(ascending=False)
             .head(15)
             .index
         )
         strike_df = (
-            results[results["strike"].isin(top_strikes)]
+            view_df[view_df["strike"].isin(top_strikes)]
             .groupby(["strike", "side"], as_index=False)["notional"]
             .sum()
         )
@@ -334,3 +416,29 @@ with tab_charts:
             .properties(height=320)
         )
         st.altair_chart(strike_chart, use_container_width=True)
+
+    st.caption("Notional vs. Moneyness % (Bubble Size = Vol/OI)")
+    scatter_chart = (
+        alt.Chart(view_df)
+        .mark_circle(opacity=0.8)
+        .encode(
+            x=alt.X("moneyness_pct:Q", title="Moneyness vs. Spot (%)"),
+            y=alt.Y("notional:Q", title="Est. Notional ($)", axis=alt.Axis(format="$,.0f")),
+            size=alt.Size("vol_oi:Q", title="Vol/OI", scale=alt.Scale(range=[80, 700])),
+            color=alt.Color("side:N", scale=side_colors, title="Side"),
+            tooltip=[
+                alt.Tooltip("symbol:N", title="Contract"),
+                alt.Tooltip("expiry:N", title="Expiry"),
+                alt.Tooltip("side:N", title="Side"),
+                alt.Tooltip("regime:N", title="Regime"),
+                alt.Tooltip("strike:Q", title="Strike", format="$.2f"),
+                alt.Tooltip("moneyness_pct:Q", title="Moneyness %", format="+.2f%"),
+                alt.Tooltip("vol_oi:Q", title="Vol/OI", format=".2f"),
+                alt.Tooltip("spread_pct:Q", title="Spread %", format=".1f%"),
+                alt.Tooltip("aggressor:N", title="Aggressor"),
+                alt.Tooltip("notional:Q", title="Notional", format="$,.0f"),
+            ],
+        )
+        .properties(height=340)
+    )
+    st.altair_chart(scatter_chart, use_container_width=True)
