@@ -131,6 +131,74 @@ def compute_conviction_verdict(
     }
 
 
+def detect_institutional_move(
+    df: pd.DataFrame,
+    min_contract_notional: float = 50_000.0,
+    yes_notional_floor: float = 250_000.0,
+    maybe_notional_floor: float = 100_000.0,
+) -> dict:
+    """Quick YES / MAYBE / NO check for unusual institutional-sized options prints."""
+    if df.empty:
+        return {
+            "flag": "NO",
+            "direction": "NONE",
+            "contracts": 0,
+            "notional": 0.0,
+            "skew": 0.0,
+            "ask_share": 0.0,
+            "reason": "No contracts in filtered view",
+            "top": pd.DataFrame(),
+        }
+
+    inst_df = df[df["notional"] >= min_contract_notional].copy()
+    if inst_df.empty:
+        return {
+            "flag": "NO",
+            "direction": "NONE",
+            "contracts": 0,
+            "notional": 0.0,
+            "skew": 0.0,
+            "ask_share": 0.0,
+            "reason": f"No contracts ≥ ${min_contract_notional:,.0f}",
+            "top": pd.DataFrame(),
+        }
+
+    total = float(inst_df["notional"].sum())
+    calls = float(inst_df.loc[inst_df["side"] == "CALL", "notional"].sum())
+    puts = float(inst_df.loc[inst_df["side"] == "PUT", "notional"].sum())
+    ask_notional = float(
+        inst_df.loc[inst_df["aggressor"] == "AT_OR_ABOVE_ASK", "notional"].sum()
+    )
+
+    direction = "CALLS" if calls >= puts else "PUTS"
+    skew = abs(calls - puts) / total if total > 0 else 0.0
+    ask_share = ask_notional / total if total > 0 else 0.0
+
+    if len(inst_df) >= 3 and total >= yes_notional_floor and skew >= 0.35 and ask_share >= 0.25:
+        flag = "YES"
+        reason = f"Size + breadth + skew + ask flow ({direction})"
+    elif total >= maybe_notional_floor and skew >= 0.20:
+        flag = "MAYBE"
+        reason = f"Moderate size/skew ({direction}) — verify prints"
+    else:
+        flag = "NO"
+        reason = "Below institutional size/skew/ask threshold"
+
+    top_cols = [c for c in ["symbol", "side", "strike", "expiry", "day_volume", "open_interest", "vol_oi", "notional", "aggressor"] if c in inst_df.columns]
+    top_df = inst_df.sort_values("notional", ascending=False)[top_cols].head(5)
+
+    return {
+        "flag": flag,
+        "direction": direction,
+        "contracts": len(inst_df),
+        "notional": total,
+        "skew": skew,
+        "ask_share": ask_share,
+        "reason": reason,
+        "top": top_df,
+    }
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def scan_unusual_options_alpaca(
     api_key: str,
@@ -331,6 +399,18 @@ with st.sidebar:
     min_contracts_gate = st.number_input("Min Contracts for Gate", min_value=1, value=5, step=1)
     high_conv_score = st.slider("High Conviction Score Cutoff", 50, 95, 75, step=5)
 
+    st.divider()
+    st.header("Institutional Move Check")
+    min_inst_notional = st.number_input(
+        "Min Contract Notional ($)", min_value=5_000, value=50_000, step=5_000
+    )
+    yes_notional_floor = st.number_input(
+        "YES Total Notional Floor ($)", min_value=25_000, value=250_000, step=25_000
+    )
+    maybe_notional_floor = st.number_input(
+        "MAYBE Total Notional Floor ($)", min_value=10_000, value=100_000, step=10_000
+    )
+
     with st.expander("API Credentials", expanded=not (env_key and env_secret)):
         api_key = st.text_input("Alpaca API Key", value=env_key, type="password")
         secret_key = st.text_input("Alpaca Secret Key", value=env_secret, type="password")
@@ -391,7 +471,7 @@ if view_df.empty:
     )
     st.stop()
 
-# Summary Metrics, Legacy Bias & Gated Verdict
+# Summary Metrics, Legacy Bias, Gated Verdict & Institutional Move Check
 total_notional = view_df["notional"].sum()
 call_notional = view_df.loc[view_df["side"] == "CALL", "notional"].sum()
 put_notional = view_df.loc[view_df["side"] == "PUT", "notional"].sum()
@@ -419,19 +499,46 @@ conviction = compute_conviction_verdict(
     high_conviction_score=int(high_conv_score),
 )
 
-m1, m2, m3, m4, m5, m6 = st.columns(6)
+inst_move = detect_institutional_move(
+    view_df,
+    min_contract_notional=float(min_inst_notional),
+    yes_notional_floor=float(yes_notional_floor),
+    maybe_notional_floor=float(maybe_notional_floor),
+)
+
+m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
 m1.metric("Flagged Contracts", f"{len(view_df)} / {len(raw_results)}")
 m2.metric("Filtered Notional", f"${total_notional:,.0f}")
 m3.metric("Call / Put Notional", f"${call_notional:,.0f} / ${put_notional:,.0f}")
 m4.metric("Put/Call Notional", f"{pcr_notional:.2f}x" if pd.notna(pcr_notional) else "N/A")
 m5.metric("Flow Bias (Ask Hits)", f"{bias} ({ask_hits})")
 m6.metric("Conviction Verdict", f"{conviction['verdict']} ({conviction['score']})")
+m7.metric(
+    "Institutional Move",
+    f"{inst_move['flag']} ({inst_move['direction']})" if inst_move["contracts"] else inst_move["flag"],
+)
 
 st.caption(
     f"Verdict check: {conviction['reason']}  |  "
-    "Note: Scanners cannot distinguish buy-to-open from sell-to-open or single-leg bets from spreads. "
+    f"Institutional check: {inst_move['reason']} "
+    f"(n={inst_move['contracts']}, ${inst_move['notional']:,.0f}, ask={inst_move['ask_share']:.0%})  |  "
     f"Ask-side notional: Calls ${ask_call_notional:,.0f} vs. Puts ${ask_put_notional:,.0f}."
 )
+
+with st.expander("Top 5 Institutional-Size Prints", expanded=inst_move["flag"] in ("YES", "MAYBE")):
+    if inst_move["top"].empty:
+        st.caption(inst_move["reason"])
+    else:
+        st.dataframe(
+            inst_move["top"],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "strike": st.column_config.NumberColumn("Strike", format="$%.2f"),
+                "vol_oi": st.column_config.NumberColumn("Vol/OI", format="%.2f"),
+                "notional": st.column_config.NumberColumn("Est. Notional", format="$%.0f"),
+            },
+        )
 
 # Tabs
 tab_table, tab_charts = st.tabs(["Flow Table", "Charts"])
