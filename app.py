@@ -45,6 +45,92 @@ def classify_quote_quality(row: pd.Series) -> str:
     return "WIDE"
 
 
+def compute_conviction_verdict(
+    df: pd.DataFrame,
+    min_good_quote_share: float = 0.50,
+    max_weighted_spread_pct: float = 35.0,
+    min_contracts: int = 5,
+    high_conviction_score: int = 75,
+) -> dict:
+    """Compute a gated research/conviction verdict (not a standalone entry signal)."""
+    total = float(df["notional"].sum())
+    if df.empty or total <= 0:
+        return {
+            "verdict": "NO_EDGE",
+            "score": 0,
+            "good_quote_share": 0.0,
+            "weighted_spread_pct": np.nan,
+            "skew": 0.0,
+            "ask_share": 0.0,
+            "reason": "No filtered notional",
+        }
+
+    calls = float(df.loc[df["side"] == "CALL", "notional"].sum())
+    puts = float(df.loc[df["side"] == "PUT", "notional"].sum())
+    ask_calls = float(
+        df.loc[(df["side"] == "CALL") & (df["aggressor"] == "AT_OR_ABOVE_ASK"), "notional"].sum()
+    )
+    ask_puts = float(
+        df.loc[(df["side"] == "PUT") & (df["aggressor"] == "AT_OR_ABOVE_ASK"), "notional"].sum()
+    )
+
+    valid_q = df[df["quote_quality"].isin(["TIGHT", "MODERATE"])]["notional"].sum()
+    good_quote_share = valid_q / total
+    w_spread = float((df["spread_pct"].fillna(999.0) * df["notional"]).sum() / total)
+
+    # Gate 1: Execution / quote quality & sample breadth
+    if good_quote_share < min_good_quote_share or w_spread > max_weighted_spread_pct or len(df) < min_contracts:
+        return {
+            "verdict": "NO_TRADE / ILLIQUID",
+            "score": 20,
+            "good_quote_share": good_quote_share,
+            "weighted_spread_pct": w_spread,
+            "skew": abs(calls - puts) / total,
+            "ask_share": max(ask_calls, ask_puts) / total,
+            "reason": (
+                f"Gate failed — good-quote notional {good_quote_share:.0%} "
+                f"(req ≥{min_good_quote_share:.0%}), wtd spread {w_spread:.1f}% "
+                f"(max {max_weighted_spread_pct:.0f}%), n={len(df)} (req ≥{min_contracts})"
+            ),
+        }
+
+    # Gate 2: Directional alignment & aggressor confirmation
+    skew = abs(calls - puts) / total
+    direction = "BULL" if calls > puts else "BEAR"
+    dominant_ask = ask_calls if direction == "BULL" else ask_puts
+    opposing_ask = ask_puts if direction == "BULL" else ask_calls
+    ask_share = dominant_ask / total
+
+    ask_clean = dominant_ask >= opposing_ask * 2.0 and dominant_ask > 0
+    score = int(
+        np.clip(
+            skew * 45.0 + min(ask_share, 0.5) * 70.0 + good_quote_share * 25.0,
+            0,
+            100,
+        )
+    )
+
+    if score >= high_conviction_score and ask_clean:
+        verdict = f"HIGH CONVICTION {direction}"
+    elif skew >= 0.25:
+        verdict = f"{direction} LEAN (VERIFY)"
+    else:
+        verdict = "MIXED / NO_EDGE"
+
+    return {
+        "verdict": verdict,
+        "score": score,
+        "good_quote_share": good_quote_share,
+        "weighted_spread_pct": w_spread,
+        "skew": skew,
+        "ask_share": ask_share,
+        "reason": (
+            f"Skew {skew:.0%}, ask-share {ask_share:.0%}, "
+            f"good-quote {good_quote_share:.0%}, wtd spread {w_spread:.1f}%"
+        ),
+    }
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def scan_unusual_options_alpaca(
     api_key: str,
@@ -238,6 +324,13 @@ with st.sidebar:
         step=5,
     )
 
+    st.divider()
+    st.header("Conviction Gate Thresholds")
+    min_good_quote_pct = st.slider("Min Tight/Moderate Notional %", 0, 100, 50, step=5)
+    max_wtd_spread_pct = st.slider("Max Weighted Spread %", 10, 150, 35, step=5)
+    min_contracts_gate = st.number_input("Min Contracts for Gate", min_value=1, value=5, step=1)
+    high_conv_score = st.slider("High Conviction Score Cutoff", 50, 95, 75, step=5)
+
     with st.expander("API Credentials", expanded=not (env_key and env_secret)):
         api_key = st.text_input("Alpaca API Key", value=env_key, type="password")
         secret_key = st.text_input("Alpaca Secret Key", value=env_secret, type="password")
@@ -298,7 +391,7 @@ if view_df.empty:
     )
     st.stop()
 
-# Summary Metrics & Flow Bias
+# Summary Metrics, Legacy Bias & Gated Verdict
 total_notional = view_df["notional"].sum()
 call_notional = view_df.loc[view_df["side"] == "CALL", "notional"].sum()
 put_notional = view_df.loc[view_df["side"] == "PUT", "notional"].sum()
@@ -318,14 +411,24 @@ elif put_notional > call_notional * 1.35 and ask_put_notional >= ask_call_notion
 else:
     bias = "MIXED / UNCLEAR"
 
-m1, m2, m3, m4, m5 = st.columns(5)
+conviction = compute_conviction_verdict(
+    view_df,
+    min_good_quote_share=min_good_quote_pct / 100.0,
+    max_weighted_spread_pct=float(max_wtd_spread_pct),
+    min_contracts=int(min_contracts_gate),
+    high_conviction_score=int(high_conv_score),
+)
+
+m1, m2, m3, m4, m5, m6 = st.columns(6)
 m1.metric("Flagged Contracts", f"{len(view_df)} / {len(raw_results)}")
 m2.metric("Filtered Notional", f"${total_notional:,.0f}")
 m3.metric("Call / Put Notional", f"${call_notional:,.0f} / ${put_notional:,.0f}")
 m4.metric("Put/Call Notional", f"{pcr_notional:.2f}x" if pd.notna(pcr_notional) else "N/A")
 m5.metric("Flow Bias (Ask Hits)", f"{bias} ({ask_hits})")
+m6.metric("Conviction Verdict", f"{conviction['verdict']} ({conviction['score']})")
 
 st.caption(
+    f"Verdict check: {conviction['reason']}  |  "
     "Note: Scanners cannot distinguish buy-to-open from sell-to-open or single-leg bets from spreads. "
     f"Ask-side notional: Calls ${ask_call_notional:,.0f} vs. Puts ${ask_put_notional:,.0f}."
 )
