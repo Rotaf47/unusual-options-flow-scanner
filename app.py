@@ -166,7 +166,8 @@ def scan_unusual_options_alpaca(
     df["quote_quality"] = df.apply(classify_quote_quality, axis=1)
 
     df["price_ref"] = np.where(df["mid"] > 0, df["mid"], df["last_price"])
-    df["vol_oi"] = df["day_volume"] / df["open_interest"].replace(0, pd.NA)
+    vol_oi_series = df["day_volume"] / df["open_interest"].replace(0, np.nan)
+    df["vol_oi"] = pd.to_numeric(vol_oi_series, errors="coerce").astype("float64")
     df["notional"] = df["day_volume"] * df["price_ref"] * 100.0
     df["notional_last"] = df["day_volume"] * df["last_price"] * 100.0
     df["moneyness_pct"] = (df["strike"] - spot) / spot * 100.0
@@ -418,13 +419,16 @@ with tab_charts:
         st.altair_chart(strike_chart, use_container_width=True)
 
     st.caption("Notional vs. Moneyness % (Bubble Size = Vol/OI)")
-    scatter_df = view_df.copy()
-    scatter_df["vol_oi_plot"] = (
-        pd.to_numeric(scatter_df["vol_oi"], errors="coerce")
-        .fillna(1.0)
-        .clip(lower=0.1)
-    )
-    scatter_df = scatter_df.dropna(subset=["moneyness_pct", "notional"])
+    scatter_df = pd.DataFrame(
+        {
+            "moneyness_pct": pd.to_numeric(view_df["moneyness_pct"], errors="coerce").astype("float64"),
+            "notional": pd.to_numeric(view_df["notional"], errors="coerce").astype("float64"),
+            "vol_oi": pd.to_numeric(view_df["vol_oi"], errors="coerce").fillna(1.0).clip(lower=0.5).astype("float64"),
+            "side": view_df["side"].astype(str),
+            "symbol": view_df["symbol"].astype(str),
+            "strike": pd.to_numeric(view_df["strike"], errors="coerce").astype("float64"),
+        }
+    ).dropna(subset=["moneyness_pct", "notional"])
 
     if scatter_df.empty:
         st.info("No rows with valid moneyness and notional values to plot.")
@@ -434,28 +438,20 @@ with tab_charts:
             .mark_circle(opacity=0.85)
             .encode(
                 x=alt.X("moneyness_pct:Q", title="Moneyness vs. Spot (%)"),
-                y=alt.Y("notional:Q", title="Est. Notional ($)", axis=alt.Axis(format="$,.0f")),
-                size=alt.Size(
-                    "vol_oi_plot:Q",
-                    scale=alt.Scale(range=[90, 650]),
-                    legend=None,
-                ),
+                y=alt.Y("notional:Q", title="Est. Notional ($)"),
+                size=alt.Size("vol_oi:Q", scale=alt.Scale(range=[100, 600]), legend=None),
                 color=alt.Color(
                     "side:N",
                     scale=side_colors,
                     legend=alt.Legend(title="Side", orient="bottom"),
                 ),
                 tooltip=[
-                    alt.Tooltip("symbol:N", title="Contract"),
-                    alt.Tooltip("expiry:N", title="Expiry"),
-                    alt.Tooltip("side:N", title="Side"),
-                    alt.Tooltip("regime:N", title="Regime"),
-                    alt.Tooltip("strike:Q", title="Strike", format="$.2f"),
-                    alt.Tooltip("moneyness_pct:Q", title="Moneyness %", format="+.2f%"),
-                    alt.Tooltip("vol_oi:Q", title="Vol/OI", format=".2f"),
-                    alt.Tooltip("spread_pct:Q", title="Spread %", format=".1f%"),
-                    alt.Tooltip("aggressor:N", title="Aggressor"),
-                    alt.Tooltip("notional:Q", title="Notional", format="$,.0f"),
+                    "symbol:N",
+                    "side:N",
+                    alt.Tooltip("strike:Q", format=".2f"),
+                    alt.Tooltip("moneyness_pct:Q", format=".2f"),
+                    alt.Tooltip("vol_oi:Q", format=".2f"),
+                    alt.Tooltip("notional:Q", format=".0f"),
                 ],
             )
             .properties(height=340)
