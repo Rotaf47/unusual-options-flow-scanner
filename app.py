@@ -406,7 +406,7 @@ with tab_charts:
             .encode(
                 x=alt.X("strike:O", title="Strike ($)", sort=alt.Sort(order="ascending")),
                 y=alt.Y("notional:Q", title="Est. Notional ($)", axis=alt.Axis(format="$,.0f")),
-                color=alt.Color("side:N", scale=side_colors, title="Side"),
+                color=alt.Color("side:N", scale=side_colors, legend=alt.Legend(title="Side", orient="bottom")),
                 tooltip=[
                     alt.Tooltip("strike:O", title="Strike ($)"),
                     alt.Tooltip("side:N", title="Side"),
@@ -418,27 +418,46 @@ with tab_charts:
         st.altair_chart(strike_chart, use_container_width=True)
 
     st.caption("Notional vs. Moneyness % (Bubble Size = Vol/OI)")
-    scatter_chart = (
-        alt.Chart(view_df)
-        .mark_circle(opacity=0.8)
-        .encode(
-            x=alt.X("moneyness_pct:Q", title="Moneyness vs. Spot (%)"),
-            y=alt.Y("notional:Q", title="Est. Notional ($)", axis=alt.Axis(format="$,.0f")),
-            size=alt.Size("vol_oi:Q", title="Vol/OI", scale=alt.Scale(range=[80, 700])),
-            color=alt.Color("side:N", scale=side_colors, title="Side"),
-            tooltip=[
-                alt.Tooltip("symbol:N", title="Contract"),
-                alt.Tooltip("expiry:N", title="Expiry"),
-                alt.Tooltip("side:N", title="Side"),
-                alt.Tooltip("regime:N", title="Regime"),
-                alt.Tooltip("strike:Q", title="Strike", format="$.2f"),
-                alt.Tooltip("moneyness_pct:Q", title="Moneyness %", format="+.2f%"),
-                alt.Tooltip("vol_oi:Q", title="Vol/OI", format=".2f"),
-                alt.Tooltip("spread_pct:Q", title="Spread %", format=".1f%"),
-                alt.Tooltip("aggressor:N", title="Aggressor"),
-                alt.Tooltip("notional:Q", title="Notional", format="$,.0f"),
-            ],
-        )
-        .properties(height=340)
+    scatter_df = view_df.copy()
+    scatter_df["vol_oi_plot"] = (
+        pd.to_numeric(scatter_df["vol_oi"], errors="coerce")
+        .fillna(1.0)
+        .clip(lower=0.1)
     )
-    st.altair_chart(scatter_chart, use_container_width=True)
+    scatter_df = scatter_df.dropna(subset=["moneyness_pct", "notional"])
+
+    if scatter_df.empty:
+        st.info("No rows with valid moneyness and notional values to plot.")
+    else:
+        scatter_chart = (
+            alt.Chart(scatter_df)
+            .mark_circle(opacity=0.85)
+            .encode(
+                x=alt.X("moneyness_pct:Q", title="Moneyness vs. Spot (%)"),
+                y=alt.Y("notional:Q", title="Est. Notional ($)", axis=alt.Axis(format="$,.0f")),
+                size=alt.Size(
+                    "vol_oi_plot:Q",
+                    scale=alt.Scale(range=[90, 650]),
+                    legend=None,
+                ),
+                color=alt.Color(
+                    "side:N",
+                    scale=side_colors,
+                    legend=alt.Legend(title="Side", orient="bottom"),
+                ),
+                tooltip=[
+                    alt.Tooltip("symbol:N", title="Contract"),
+                    alt.Tooltip("expiry:N", title="Expiry"),
+                    alt.Tooltip("side:N", title="Side"),
+                    alt.Tooltip("regime:N", title="Regime"),
+                    alt.Tooltip("strike:Q", title="Strike", format="$.2f"),
+                    alt.Tooltip("moneyness_pct:Q", title="Moneyness %", format="+.2f%"),
+                    alt.Tooltip("vol_oi:Q", title="Vol/OI", format=".2f"),
+                    alt.Tooltip("spread_pct:Q", title="Spread %", format=".1f%"),
+                    alt.Tooltip("aggressor:N", title="Aggressor"),
+                    alt.Tooltip("notional:Q", title="Notional", format="$,.0f"),
+                ],
+            )
+            .properties(height=340)
+        )
+        st.altair_chart(scatter_chart, use_container_width=True)
