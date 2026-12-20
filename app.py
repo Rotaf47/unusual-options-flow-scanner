@@ -31,6 +31,26 @@ st.set_page_config(
     layout="wide",
 )
 
+st.markdown(
+    """
+    <style>
+    [data-testid="stMetricValue"] {
+        font-size: clamp(1.0rem, 1.35vw, 1.35rem) !important;
+        line-height: 1.25 !important;
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
+    }
+    [data-testid="stMetricLabel"] {
+        font-size: 0.82rem !important;
+    }
+    [data-testid="stMetricDelta"] {
+        font-size: 0.78rem !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 
 def get_credentials() -> tuple[str, str]:
     """Load Alpaca keys from environment/.env first, falling back to st.secrets."""
