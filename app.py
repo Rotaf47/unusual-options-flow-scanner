@@ -110,26 +110,33 @@ def summarize_iv_call_flow(
     out["falling_or_stable_iv"] = out["iv_regime"].isin(["FALLING", "STABLE"])
 
     call_mask = out["side"] == "CALL"
+    hist_call_mask = call_mask & out["iv_chg"].notna()
     ask_call_mask = call_mask & (out["aggressor"] == "AT_OR_ABOVE_ASK")
     bull_iv_mask = call_mask & out["falling_or_stable_iv"]
     bull_iv_ask_mask = ask_call_mask & out["falling_or_stable_iv"]
     rising_call_mask = call_mask & (out["iv_regime"] == "RISING")
 
     total_call_notional = float(out.loc[call_mask, "notional"].sum())
+    hist_call_notional = float(out.loc[hist_call_mask, "notional"].sum())
     bull_iv_notional = float(out.loc[bull_iv_mask, "notional"].sum())
     bull_iv_ask_notional = float(out.loc[bull_iv_ask_mask, "notional"].sum())
     rising_call_notional = float(out.loc[rising_call_mask, "notional"].sum())
 
+    # Divide only by call notional that actually has a valid IV baseline (ignore NO_HIST)
     tracked_share = (
-        bull_iv_notional / total_call_notional if total_call_notional > 0 else 0.0
+        bull_iv_notional / hist_call_notional if hist_call_notional > 0 else 0.0
     )
     rising_call_share = (
-        rising_call_notional / total_call_notional if total_call_notional > 0 else 0.0
+        rising_call_notional / hist_call_notional if hist_call_notional > 0 else 0.0
     )
+    hist_coverage = (
+        hist_call_notional / total_call_notional if total_call_notional > 0 else 0.0
+    )
+
     median_iv = float(out["iv"].median()) if out["iv"].notna().any() else np.nan
     median_iv_chg = float(out["iv_chg"].median()) if out["iv_chg"].notna().any() else np.nan
 
-    has_history = bool(prev_map) and out["iv_chg"].notna().any()
+    has_history = bool(prev_map) and hist_call_notional > 0
     confirmed = has_history and (tracked_share >= 0.50) and (bull_iv_ask_notional > 0)
 
     if not has_history:
@@ -137,7 +144,7 @@ def summarize_iv_call_flow(
         bonus = 0
     elif confirmed:
         label = "CONFIRMED"
-        bonus = 12 if median_iv_chg is not np.nan and median_iv_chg < -stable_band else 8
+        bonus = 12 if pd.notna(median_iv_chg) and median_iv_chg < -stable_band else 8
     elif tracked_share >= 0.50:
         label = "PARTIAL"
         bonus = 5
@@ -157,6 +164,7 @@ def summarize_iv_call_flow(
         "bull_iv_ask_notional": bull_iv_ask_notional,
         "tracked_share": tracked_share,
         "rising_call_share": rising_call_share,
+        "hist_coverage": hist_coverage,
         "median_iv": median_iv,
         "median_iv_chg": median_iv_chg,
     }
@@ -694,7 +702,7 @@ m6.metric("Conviction Verdict", f"{conviction['verdict']} ({conviction['score']}
 m7.metric(
     "IV / Call Flow",
     iv_flow["label"],
-    delta=f"{iv_flow['tracked_share']:.0%} call $" if iv_flow["has_history"] else "Run 2nd scan",
+    delta=f"{iv_flow['tracked_share']:.0%} tracked $" if iv_flow["has_history"] else "Run 2nd scan",
 )
 m8.metric(
     "Institutional Move",
@@ -708,7 +716,8 @@ med_iv_chg_str = (
 )
 st.caption(
     f"Verdict check: {conviction['reason']}  |  "
-    f"IV/Call check: median ΔIV {med_iv_chg_str}, rising-IV call share {iv_flow['rising_call_share']:.0%}  |  "
+    f"IV/Call check: median ΔIV {med_iv_chg_str}, rising-IV call share {iv_flow['rising_call_share']:.0%}, "
+    f"hist coverage {iv_flow['hist_coverage']:.0%}  |  "
     f"Institutional check: {inst_move['reason']} "
     f"(n={inst_move['contracts']}, ${inst_move['notional']:,.0f}, ask={inst_move['ask_share']:.0%})  |  "
     f"Ask-side notional: Calls ${ask_call_notional:,.0f} vs. Puts ${ask_put_notional:,.0f}."
