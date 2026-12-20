@@ -120,7 +120,7 @@ def compute_stock_rvol_alpaca(
             "latest_vol": latest_vol,
             "avg_vol": np.nan,
             "lookback_bars": len(vols),
-            "regime": "NO_DATA",
+            "regime": "No data",
         }
 
     latest_vol = vols[-1]
@@ -134,15 +134,17 @@ def compute_stock_rvol_alpaca(
     rvol_20d = (latest_vol / avg_vol_20) if avg_vol_20 and avg_vol_20 > 0 else np.nan
 
     if pd.isna(rvol):
-        regime = "NO_DATA"
-    elif rvol >= 1.5:
-        regime = "HIGH_RVOL"
-    elif rvol >= 1.15:
-        regime = "ELEVATED"
-    elif rvol >= 0.85:
-        regime = "NORMAL"
+        regime = "No data"
+    elif rvol >= 3.0:
+        regime = "Unusual activity"
+    elif rvol >= 1.75:
+        regime = "Strong volume expansion"
+    elif rvol >= 1.25:
+        regime = "Noticeably elevated"
+    elif rvol >= 0.75:
+        regime = "Normal trading"
     else:
-        regime = "LOW_RVOL"
+        regime = "Quiet trading"
 
     return {
         "rvol": float(rvol) if pd.notna(rvol) else np.nan,
@@ -589,6 +591,7 @@ def scan_unusual_options_alpaca(
         np.where(df["moneyness_pct"].abs() <= 2.5, "NEAR_ATM", "OTM"),
     )
     df["stock_rvol"] = rvol_info["rvol"]
+    df["rvol_interpretation"] = rvol_info["regime"]
 
     filtered = df[
         (df["day_volume"] >= min_volume) & (df["vol_oi"] >= min_vol_oi)
@@ -616,6 +619,7 @@ def scan_unusual_options_alpaca(
         "aggressor",
         "last_size",
         "stock_rvol",
+        "rvol_interpretation",
     ]
     return filtered.sort_values("notional", ascending=False)[cols].reset_index(drop=True), meta_info
 
@@ -747,6 +751,10 @@ prev_iv_map: dict[str, float] = st.session_state.get("scan_prev_iv_map", {})
 
 rvol_val = meta.get("rvol", np.nan)
 rvol_str = f"{rvol_val:.2f}x" if pd.notna(rvol_val) else "N/A"
+rvol_label = meta.get("rvol_regime", "No data")
+avg_vol = meta.get("avg_stock_vol", np.nan)
+avg_vol_str = f"vs {avg_vol:,.0f} avg" if pd.notna(avg_vol) else ""
+
 st.subheader(f"{meta['ticker']}  •  Spot: ${meta['spot']:,.2f}")
 
 if raw_results.empty:
@@ -820,8 +828,8 @@ m3.metric("Call / Put Notional", f"${call_notional:,.0f} / ${put_notional:,.0f}"
 m4.metric("Put/Call Notional", f"{pcr_notional:.2f}x" if pd.notna(pcr_notional) else "N/A")
 m5.metric(
     "Equity RVOL",
-    rvol_str,
-    delta=f"vs {meta.get('avg_stock_vol', 0):,.0f} avg" if pd.notna(meta.get("avg_stock_vol", np.nan)) else None,
+    f"{rvol_str} • {rvol_label}" if pd.notna(rvol_val) else "N/A",
+    delta=avg_vol_str if avg_vol_str else None,
 )
 m6.metric("Flow Bias (Ask Hits)", f"{bias} ({ask_hits})")
 m7.metric("Conviction Verdict", f"{conviction['verdict']} ({conviction['score']})")
@@ -888,6 +896,7 @@ with tab_table:
             "iv_chg": st.column_config.NumberColumn("ΔIV", format="%+.2%"),
             "delta": st.column_config.NumberColumn("Delta", format="%.3f"),
             "stock_rvol": st.column_config.NumberColumn("Equity RVOL", format="%.2f"),
+            "rvol_interpretation": st.column_config.TextColumn("RVOL Interpretation"),
         },
     )
     csv = view_df.to_csv(index=False).encode("utf-8")
