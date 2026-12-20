@@ -10,7 +10,11 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from alpaca.data.historical.option import OptionHistoricalDataClient
-from alpaca.data.historical.stock import StockHistoricalDataClient, StockLatestTradeRequest
+from alpaca.data.historical.stock import (
+    StockBarsRequest,
+    StockHistoricalDataClient,
+    StockLatestTradeRequest,
+)
 from alpaca.data.requests import OptionBarsRequest, OptionChainRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
@@ -80,11 +84,77 @@ def classify_quote_quality(row: pd.Series) -> str:
     return "WIDE"
 
 
+def compute_stock_rvol_alpaca(
+    stock_data_client: StockHistoricalDataClient,
+    underlying: str,
+    lookback_days: int = 20,
+) -> dict:
+    """Compute underlying equity RVOL from Alpaca daily stock bars."""
+    end_dt = date.today()
+    start_dt = end_dt - timedelta(days=max(lookback_days * 3, 60))
+
+    bars_resp = stock_data_client.get_stock_bars(
+        StockBarsRequest(
+            symbol_or_symbols=underlying,
+            timeframe=TimeFrame.Day,
+            start=start_dt.isoformat(),
+        )
+    )
+
+    bar_list = []
+    if hasattr(bars_resp, "data") and bars_resp.data:
+        bar_list = bars_resp.data.get(underlying, [])
+    elif isinstance(bars_resp, dict):
+        bar_list = bars_resp.get(underlying, [])
+
+    vols = [float(b.volume) for b in bar_list if getattr(b, "volume", None) is not None and b.volume > 0]
+    if len(vols) < 2:
+        latest_vol = float(vols[-1]) if vols else 0.0
+        return {
+            "rvol": np.nan,
+            "rvol_20d": np.nan,
+            "latest_vol": latest_vol,
+            "avg_vol": np.nan,
+            "lookback_bars": len(vols),
+            "regime": "NO_DATA",
+        }
+
+    latest_vol = vols[-1]
+    prior_vols = vols[:-1]
+    window = prior_vols[-lookback_days:] if len(prior_vols) >= lookback_days else prior_vols
+    avg_vol = float(np.mean(window)) if window else np.nan
+    rvol = (latest_vol / avg_vol) if avg_vol and avg_vol > 0 else np.nan
+
+    window_20 = prior_vols[-20:] if len(prior_vols) >= 20 else prior_vols
+    avg_vol_20 = float(np.mean(window_20)) if window_20 else np.nan
+    rvol_20d = (latest_vol / avg_vol_20) if avg_vol_20 and avg_vol_20 > 0 else np.nan
+
+    if pd.isna(rvol):
+        regime = "NO_DATA"
+    elif rvol >= 1.5:
+        regime = "HIGH_RVOL"
+    elif rvol >= 1.15:
+        regime = "ELEVATED"
+    elif rvol >= 0.85:
+        regime = "NORMAL"
+    else:
+        regime = "LOW_RVOL"
+
+    return {
+        "rvol": float(rvol) if pd.notna(rvol) else np.nan,
+        "rvol_20d": float(rvol_20d) if pd.notna(rvol_20d) else np.nan,
+        "latest_vol": latest_vol,
+        "avg_vol": avg_vol,
+        "lookback_bars": len(window),
+        "regime": regime,
+    }
+
+
 def summarize_iv_call_flow(
     df: pd.DataFrame,
     prev_iv_map: dict[str, float] | None = None,
-    stable_band: float = 0.015,  # +/- 1.5 vol points counts as stable
-    max_iv_change: float = 0.015,  # <= +1.5 vol pts = falling or stable
+    stable_band: float = 0.015,
+    max_iv_change: float = 0.015,
 ) -> tuple[pd.DataFrame, dict]:
     """Compare current IV against prior scan baseline and measure call-buying alignment."""
     out = df.copy()
@@ -122,7 +192,6 @@ def summarize_iv_call_flow(
     bull_iv_ask_notional = float(out.loc[bull_iv_ask_mask, "notional"].sum())
     rising_call_notional = float(out.loc[rising_call_mask, "notional"].sum())
 
-    # Divide only by call notional that actually has a valid IV baseline (ignore NO_HIST)
     tracked_share = (
         bull_iv_notional / hist_call_notional if hist_call_notional > 0 else 0.0
     )
@@ -177,8 +246,10 @@ def compute_conviction_verdict(
     min_contracts: int = 5,
     high_conviction_score: int = 75,
     iv_flow: dict | None = None,
+    rvol: float | None = None,
+    min_rvol_confirm: float = 1.25,
 ) -> dict:
-    """Compute a gated research/conviction verdict (not a standalone entry signal)."""
+    """Compute a gated research/conviction verdict incorporating IV history and equity RVOL."""
     total = float(df["notional"].sum())
     if df.empty or total <= 0:
         return {
@@ -189,6 +260,7 @@ def compute_conviction_verdict(
             "skew": 0.0,
             "ask_share": 0.0,
             "iv_bonus": 0,
+            "rvol_bonus": 0,
             "reason": "No filtered notional",
         }
 
@@ -205,8 +277,11 @@ def compute_conviction_verdict(
     good_quote_share = valid_q / total
     w_spread = float((df["spread_pct"].fillna(999.0) * df["notional"]).sum() / total)
 
-    # Gate 1: Execution / quote quality & sample breadth
-    if good_quote_share < min_good_quote_share or w_spread > max_weighted_spread_pct or len(df) < min_contracts:
+    if (
+        good_quote_share < min_good_quote_share
+        or w_spread > max_weighted_spread_pct
+        or len(df) < min_contracts
+    ):
         return {
             "verdict": "NO_TRADE / ILLIQUID",
             "score": 20,
@@ -215,6 +290,7 @@ def compute_conviction_verdict(
             "skew": abs(calls - puts) / total,
             "ask_share": max(ask_calls, ask_puts) / total,
             "iv_bonus": 0,
+            "rvol_bonus": 0,
             "reason": (
                 f"Gate failed — good-quote notional {good_quote_share:.0%} "
                 f"(req ≥{min_good_quote_share:.0%}), wtd spread {w_spread:.1f}% "
@@ -222,7 +298,6 @@ def compute_conviction_verdict(
             ),
         }
 
-    # Gate 2: Directional alignment & aggressor confirmation
     skew = abs(calls - puts) / total
     direction = "BULL" if calls > puts else "BEAR"
     dominant_ask = ask_calls if direction == "BULL" else ask_puts
@@ -230,7 +305,7 @@ def compute_conviction_verdict(
     ask_share = dominant_ask / total
 
     ask_clean = dominant_ask >= opposing_ask * 2.0 and dominant_ask > 0
-    base_score = skew * 45.0 + min(ask_share, 0.5) * 70.0 + good_quote_share * 25.0
+    base_score = skew * 40.0 + min(ask_share, 0.5) * 60.0 + good_quote_share * 20.0
 
     iv_bonus = 0
     iv_note = "IV hist: N/A"
@@ -239,9 +314,21 @@ def compute_conviction_verdict(
             iv_bonus = int(iv_flow.get("bonus", 0))
         iv_note = f"IV flow: {iv_flow.get('label', 'MIXED')} ({iv_bonus:+d})"
 
-    score = int(np.clip(base_score + iv_bonus, 0, 100))
+    rvol_bonus = 0
+    rvol_note = "RVOL: N/A"
+    if rvol is not None and pd.notna(rvol):
+        if rvol >= max(min_rvol_confirm * 1.2, 1.5):
+            rvol_bonus = 12
+        elif rvol >= min_rvol_confirm:
+            rvol_bonus = 7
+        elif rvol < 0.85:
+            rvol_bonus = -8
+        rvol_note = f"RVOL {rvol:.2f}x ({rvol_bonus:+d})"
 
-    if score >= high_conviction_score and ask_clean:
+    score = int(np.clip(base_score + iv_bonus + rvol_bonus, 0, 100))
+
+    rvol_confirmed = (rvol is None) or pd.isna(rvol) or (rvol >= min_rvol_confirm)
+    if score >= high_conviction_score and ask_clean and rvol_confirmed:
         verdict = f"HIGH CONVICTION {direction}"
     elif skew >= 0.25:
         verdict = f"{direction} LEAN (VERIFY)"
@@ -256,9 +343,11 @@ def compute_conviction_verdict(
         "skew": skew,
         "ask_share": ask_share,
         "iv_bonus": iv_bonus,
+        "rvol_bonus": rvol_bonus,
         "reason": (
             f"Skew {skew:.0%}, ask-share {ask_share:.0%}, "
-            f"good-quote {good_quote_share:.0%}, wtd spread {w_spread:.1f}%, {iv_note}"
+            f"good-quote {good_quote_share:.0%}, wtd spread {w_spread:.1f}%, "
+            f"{iv_note}, {rvol_note}"
         ),
     }
 
@@ -268,8 +357,10 @@ def detect_institutional_move(
     min_contract_notional: float = 50_000.0,
     yes_notional_floor: float = 250_000.0,
     maybe_notional_floor: float = 100_000.0,
+    rvol: float | None = None,
+    min_rvol_confirm: float = 1.25,
 ) -> dict:
-    """Quick YES / MAYBE / NO check for unusual institutional-sized options prints."""
+    """Quick YES / MAYBE / NO check for unusual institutional-sized options prints + RVOL."""
     if df.empty:
         return {
             "flag": "NO",
@@ -278,6 +369,7 @@ def detect_institutional_move(
             "notional": 0.0,
             "skew": 0.0,
             "ask_share": 0.0,
+            "rvol_confirmed": False,
             "reason": "No contracts in filtered view",
             "top": pd.DataFrame(),
         }
@@ -291,6 +383,7 @@ def detect_institutional_move(
             "notional": 0.0,
             "skew": 0.0,
             "ask_share": 0.0,
+            "rvol_confirmed": False,
             "reason": f"No contracts ≥ ${min_contract_notional:,.0f}",
             "top": pd.DataFrame(),
         }
@@ -305,10 +398,15 @@ def detect_institutional_move(
     direction = "CALLS" if calls >= puts else "PUTS"
     skew = abs(calls - puts) / total if total > 0 else 0.0
     ask_share = ask_notional / total if total > 0 else 0.0
+    rvol_ok = bool(rvol is not None and pd.notna(rvol) and rvol >= min_rvol_confirm)
 
     if len(inst_df) >= 3 and total >= yes_notional_floor and skew >= 0.35 and ask_share >= 0.25:
-        flag = "YES"
-        reason = f"Size + breadth + skew + ask flow ({direction})"
+        if rvol_ok:
+            flag = "YES"
+            reason = f"Size + breadth + skew + ask flow + RVOL≥{min_rvol_confirm:.2f}x ({direction})"
+        else:
+            flag = "MAYBE"
+            reason = f"Strong options flow, but RVOL below {min_rvol_confirm:.2f}x ({direction})"
     elif total >= maybe_notional_floor and skew >= 0.20:
         flag = "MAYBE"
         reason = f"Moderate size/skew ({direction}) — verify prints"
@@ -342,6 +440,7 @@ def detect_institutional_move(
         "notional": total,
         "skew": skew,
         "ask_share": ask_share,
+        "rvol_confirmed": rvol_ok,
         "reason": reason,
         "top": top_df,
     }
@@ -356,17 +455,34 @@ def scan_unusual_options_alpaca(
     days_to_expiry_max: int,
     min_volume: int,
     min_vol_oi: float,
-) -> tuple[pd.DataFrame, float]:
+    rvol_lookback_days: int = 20,
+) -> tuple[pd.DataFrame, dict]:
     underlying = underlying.upper().strip()
     trade_client = TradingClient(api_key=api_key, secret_key=secret_key, paper=paper)
     opt_data_client = OptionHistoricalDataClient(api_key=api_key, secret_key=secret_key)
     stock_data_client = StockHistoricalDataClient(api_key=api_key, secret_key=secret_key)
 
-    # 1. Latest underlying spot price
+    # 1. Latest underlying spot price + Equity RVOL
     spot_resp = stock_data_client.get_stock_latest_trade(
         StockLatestTradeRequest(symbol_or_symbols=underlying)
     )
     spot = float(spot_resp[underlying].price)
+    rvol_info = compute_stock_rvol_alpaca(
+        stock_data_client=stock_data_client,
+        underlying=underlying,
+        lookback_days=rvol_lookback_days,
+    )
+
+    meta_info = {
+        "ticker": underlying,
+        "spot": spot,
+        "rvol": rvol_info["rvol"],
+        "rvol_20d": rvol_info["rvol_20d"],
+        "stock_vol": rvol_info["latest_vol"],
+        "avg_stock_vol": rvol_info["avg_vol"],
+        "rvol_regime": rvol_info["regime"],
+        "rvol_bars": rvol_info["lookback_bars"],
+    }
 
     # 2. Active contracts metadata (includes open_interest)
     today = date.today()
@@ -382,7 +498,7 @@ def scan_unusual_options_alpaca(
     )
     contracts = contracts_resp.option_contracts
     if not contracts:
-        return pd.DataFrame(), spot
+        return pd.DataFrame(), meta_info
 
     meta_df = pd.DataFrame(
         [
@@ -478,6 +594,7 @@ def scan_unusual_options_alpaca(
         "DEEP_ITM",
         np.where(df["moneyness_pct"].abs() <= 2.5, "NEAR_ATM", "OTM"),
     )
+    df["stock_rvol"] = rvol_info["rvol"]
 
     filtered = df[
         (df["day_volume"] >= min_volume) & (df["vol_oi"] >= min_vol_oi)
@@ -504,8 +621,9 @@ def scan_unusual_options_alpaca(
         "delta",
         "aggressor",
         "last_size",
+        "stock_rvol",
     ]
-    return filtered.sort_values("notional", ascending=False)[cols].reset_index(drop=True), spot
+    return filtered.sort_values("notional", ascending=False)[cols].reset_index(drop=True), meta_info
 
 
 # --- UI Layout ---
@@ -521,6 +639,11 @@ with st.sidebar:
     min_volume = st.number_input("Min Daily Volume", min_value=1, value=100, step=50)
     min_vol_oi = st.number_input("Min Vol / OI Ratio", min_value=0.1, value=1.5, step=0.25)
     paper = st.toggle("Use Paper Trading Endpoint", value=True)
+
+    st.divider()
+    st.header("Equity RVOL Settings")
+    rvol_lookback_days = st.slider("RVOL Lookback (sessions)", min_value=5, max_value=60, value=20, step=5)
+    min_rvol_confirm = st.slider("Min RVOL to Confirm Flow", min_value=0.80, max_value=3.00, value=1.25, step=0.05)
 
     st.divider()
     st.header("Clarity Filters")
@@ -593,9 +716,9 @@ if run_btn:
     elif not ticker:
         st.error("Please enter a valid underlying ticker.")
     else:
-        with st.spinner(f"Scanning {ticker} options chain..."):
+        with st.spinner(f"Scanning {ticker} options chain & equity RVOL..."):
             try:
-                results, spot = scan_unusual_options_alpaca(
+                results, meta_info = scan_unusual_options_alpaca(
                     api_key=api_key,
                     secret_key=secret_key,
                     paper=paper,
@@ -603,11 +726,11 @@ if run_btn:
                     days_to_expiry_max=days_to_expiry_max,
                     min_volume=int(min_volume),
                     min_vol_oi=float(min_vol_oi),
+                    rvol_lookback_days=int(rvol_lookback_days),
                 )
-                # Capture prior baseline BEFORE overwriting with current scan
                 prev_iv_map = dict(iv_history.get(ticker, {}))
                 st.session_state["scan_results"] = results
-                st.session_state["scan_meta"] = {"ticker": ticker, "spot": spot}
+                st.session_state["scan_meta"] = meta_info
                 st.session_state["scan_prev_iv_map"] = prev_iv_map
 
                 if not results.empty and "iv" in results.columns:
@@ -628,7 +751,12 @@ raw_results: pd.DataFrame = st.session_state["scan_results"]
 meta = st.session_state["scan_meta"]
 prev_iv_map: dict[str, float] = st.session_state.get("scan_prev_iv_map", {})
 
-st.subheader(f"{meta['ticker']}  •  Spot: ${meta['spot']:,.2f}")
+rvol_val = meta.get("rvol", np.nan)
+rvol_str = f"{rvol_val:.2f}x" if pd.notna(rvol_val) else "N/A"
+st.subheader(
+    f"{meta['ticker']}  •  Spot: ${meta['spot']:,.2f}  •  "
+    f"Equity RVOL ({rvol_lookback_days}d): {rvol_str} ({meta.get('rvol_regime', 'N/A')})"
+)
 
 if raw_results.empty:
     st.warning("No contracts matched your filter criteria. Try lowering Min Volume or Min Vol/OI.")
@@ -656,7 +784,7 @@ view_df, iv_flow = summarize_iv_call_flow(
     max_iv_change=iv_max_chg_pct / 100.0,
 )
 
-# Summary Metrics, Legacy Bias, Gated Verdict & Institutional Move Check
+# Summary Metrics, Gated Verdict & Institutional Move Check
 total_notional = view_df["notional"].sum()
 call_notional = view_df.loc[view_df["side"] == "CALL", "notional"].sum()
 put_notional = view_df.loc[view_df["side"] == "PUT", "notional"].sum()
@@ -683,6 +811,8 @@ conviction = compute_conviction_verdict(
     min_contracts=int(min_contracts_gate),
     high_conviction_score=int(high_conv_score),
     iv_flow=iv_flow,
+    rvol=rvol_val,
+    min_rvol_confirm=float(min_rvol_confirm),
 )
 
 inst_move = detect_institutional_move(
@@ -690,21 +820,28 @@ inst_move = detect_institutional_move(
     min_contract_notional=float(min_inst_notional),
     yes_notional_floor=float(yes_notional_floor),
     maybe_notional_floor=float(maybe_notional_floor),
+    rvol=rvol_val,
+    min_rvol_confirm=float(min_rvol_confirm),
 )
 
-m1, m2, m3, m4, m5, m6, m7, m8 = st.columns(8)
+m1, m2, m3, m4, m5, m6, m7, m8, m9 = st.columns(9)
 m1.metric("Flagged Contracts", f"{len(view_df)} / {len(raw_results)}")
 m2.metric("Filtered Notional", f"${total_notional:,.0f}")
 m3.metric("Call / Put Notional", f"${call_notional:,.0f} / ${put_notional:,.0f}")
 m4.metric("Put/Call Notional", f"{pcr_notional:.2f}x" if pd.notna(pcr_notional) else "N/A")
-m5.metric("Flow Bias (Ask Hits)", f"{bias} ({ask_hits})")
-m6.metric("Conviction Verdict", f"{conviction['verdict']} ({conviction['score']})")
-m7.metric(
+m5.metric(
+    "Equity RVOL",
+    rvol_str,
+    delta=f"vs {meta.get('avg_stock_vol', 0):,.0f} avg" if pd.notna(meta.get("avg_stock_vol", np.nan)) else None,
+)
+m6.metric("Flow Bias (Ask Hits)", f"{bias} ({ask_hits})")
+m7.metric("Conviction Verdict", f"{conviction['verdict']} ({conviction['score']})")
+m8.metric(
     "IV / Call Flow",
     iv_flow["label"],
     delta=f"{iv_flow['tracked_share']:.0%} tracked $" if iv_flow["has_history"] else "Run 2nd scan",
 )
-m8.metric(
+m9.metric(
     "Institutional Move",
     f"{inst_move['flag']} ({inst_move['direction']})" if inst_move["contracts"] else inst_move["flag"],
 )
@@ -761,6 +898,7 @@ with tab_table:
             "prev_iv": st.column_config.NumberColumn("Prev IV", format="%.2%"),
             "iv_chg": st.column_config.NumberColumn("ΔIV", format="%+.2%"),
             "delta": st.column_config.NumberColumn("Delta", format="%.3f"),
+            "stock_rvol": st.column_config.NumberColumn("Equity RVOL", format="%.2f"),
         },
     )
     csv = view_df.to_csv(index=False).encode("utf-8")
