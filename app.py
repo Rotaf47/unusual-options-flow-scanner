@@ -35,16 +35,16 @@ st.markdown(
     """
     <style>
     [data-testid="stMetricValue"] {
-        font-size: clamp(1.0rem, 1.35vw, 1.35rem) !important;
+        font-size: clamp(1.18rem, 1.65vw, 1.65rem) !important;
         line-height: 1.25 !important;
         white-space: normal !important;
         overflow-wrap: anywhere !important;
     }
     [data-testid="stMetricLabel"] {
-        font-size: 0.82rem !important;
+        font-size: 0.9rem !important;
     }
     [data-testid="stMetricDelta"] {
-        font-size: 0.78rem !important;
+        font-size: 0.85rem !important;
     }
     </style>
     """,
