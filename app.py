@@ -1,5 +1,7 @@
+import json
 import os
 from datetime import date, timedelta
+from pathlib import Path
 
 import altair as alt
 import numpy as np
@@ -16,6 +18,8 @@ from alpaca.trading.enums import AssetStatus
 from alpaca.trading.requests import GetOptionContractsRequest
 
 load_dotenv()
+
+IV_HISTORY_PATH = Path(".iv_history.json")
 
 st.set_page_config(
     page_title="Unusual Options Scanner",
@@ -35,6 +39,37 @@ def get_credentials() -> tuple[str, str]:
     return api_key, secret_key
 
 
+def load_iv_history() -> dict[str, dict[str, float]]:
+    """Load persisted per-ticker {symbol: iv} baselines from session_state or disk."""
+    if "iv_history" in st.session_state and isinstance(st.session_state["iv_history"], dict):
+        return st.session_state["iv_history"]
+
+    history: dict[str, dict[str, float]] = {}
+    if IV_HISTORY_PATH.exists():
+        try:
+            raw = json.loads(IV_HISTORY_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                history = {
+                    str(t): {str(s): float(v) for s, v in sym_map.items() if v is not None}
+                    for t, sym_map in raw.items()
+                    if isinstance(sym_map, dict)
+                }
+        except Exception:
+            history = {}
+
+    st.session_state["iv_history"] = history
+    return history
+
+
+def save_iv_history(history: dict[str, dict[str, float]]) -> None:
+    """Persist per-ticker IV baselines in session_state and best-effort to disk."""
+    st.session_state["iv_history"] = history
+    try:
+        IV_HISTORY_PATH.write_text(json.dumps(history, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def classify_quote_quality(row: pd.Series) -> str:
     if row["bid"] <= 0 or row["ask"] <= 0 or row["mid"] <= 0:
         return "NO_QUOTE"
@@ -45,12 +80,95 @@ def classify_quote_quality(row: pd.Series) -> str:
     return "WIDE"
 
 
+def summarize_iv_call_flow(
+    df: pd.DataFrame,
+    prev_iv_map: dict[str, float] | None = None,
+    stable_band: float = 0.015,  # +/- 1.5 vol points counts as stable
+    max_iv_change: float = 0.015,  # <= +1.5 vol pts = falling or stable
+) -> tuple[pd.DataFrame, dict]:
+    """Compare current IV against prior scan baseline and measure call-buying alignment."""
+    out = df.copy()
+    prev_map = prev_iv_map or {}
+
+    out["prev_iv"] = out["symbol"].map(prev_map)
+    out["iv_chg"] = np.where(
+        out["iv"].notna() & out["prev_iv"].notna(),
+        out["iv"] - out["prev_iv"],
+        np.nan,
+    )
+
+    def _classify_iv(val: float) -> str:
+        if pd.isna(val):
+            return "NO_HIST"
+        if val < -stable_band:
+            return "FALLING"
+        if val <= max_iv_change:
+            return "STABLE"
+        return "RISING"
+
+    out["iv_regime"] = out["iv_chg"].apply(_classify_iv)
+    out["falling_or_stable_iv"] = out["iv_regime"].isin(["FALLING", "STABLE"])
+
+    call_mask = out["side"] == "CALL"
+    ask_call_mask = call_mask & (out["aggressor"] == "AT_OR_ABOVE_ASK")
+    bull_iv_mask = call_mask & out["falling_or_stable_iv"]
+    bull_iv_ask_mask = ask_call_mask & out["falling_or_stable_iv"]
+    rising_call_mask = call_mask & (out["iv_regime"] == "RISING")
+
+    total_call_notional = float(out.loc[call_mask, "notional"].sum())
+    bull_iv_notional = float(out.loc[bull_iv_mask, "notional"].sum())
+    bull_iv_ask_notional = float(out.loc[bull_iv_ask_mask, "notional"].sum())
+    rising_call_notional = float(out.loc[rising_call_mask, "notional"].sum())
+
+    tracked_share = (
+        bull_iv_notional / total_call_notional if total_call_notional > 0 else 0.0
+    )
+    rising_call_share = (
+        rising_call_notional / total_call_notional if total_call_notional > 0 else 0.0
+    )
+    median_iv = float(out["iv"].median()) if out["iv"].notna().any() else np.nan
+    median_iv_chg = float(out["iv_chg"].median()) if out["iv_chg"].notna().any() else np.nan
+
+    has_history = bool(prev_map) and out["iv_chg"].notna().any()
+    confirmed = has_history and (tracked_share >= 0.50) and (bull_iv_ask_notional > 0)
+
+    if not has_history:
+        label = "NO BASELINE"
+        bonus = 0
+    elif confirmed:
+        label = "CONFIRMED"
+        bonus = 12 if median_iv_chg is not np.nan and median_iv_chg < -stable_band else 8
+    elif tracked_share >= 0.50:
+        label = "PARTIAL"
+        bonus = 5
+    elif rising_call_share >= 0.60:
+        label = "IV SPIKE CHASE"
+        bonus = -6
+    else:
+        label = "MIXED"
+        bonus = 0
+
+    return out, {
+        "has_history": has_history,
+        "confirmed": confirmed,
+        "label": label,
+        "bonus": bonus,
+        "bull_iv_notional": bull_iv_notional,
+        "bull_iv_ask_notional": bull_iv_ask_notional,
+        "tracked_share": tracked_share,
+        "rising_call_share": rising_call_share,
+        "median_iv": median_iv,
+        "median_iv_chg": median_iv_chg,
+    }
+
+
 def compute_conviction_verdict(
     df: pd.DataFrame,
     min_good_quote_share: float = 0.50,
     max_weighted_spread_pct: float = 35.0,
     min_contracts: int = 5,
     high_conviction_score: int = 75,
+    iv_flow: dict | None = None,
 ) -> dict:
     """Compute a gated research/conviction verdict (not a standalone entry signal)."""
     total = float(df["notional"].sum())
@@ -62,6 +180,7 @@ def compute_conviction_verdict(
             "weighted_spread_pct": np.nan,
             "skew": 0.0,
             "ask_share": 0.0,
+            "iv_bonus": 0,
             "reason": "No filtered notional",
         }
 
@@ -87,6 +206,7 @@ def compute_conviction_verdict(
             "weighted_spread_pct": w_spread,
             "skew": abs(calls - puts) / total,
             "ask_share": max(ask_calls, ask_puts) / total,
+            "iv_bonus": 0,
             "reason": (
                 f"Gate failed — good-quote notional {good_quote_share:.0%} "
                 f"(req ≥{min_good_quote_share:.0%}), wtd spread {w_spread:.1f}% "
@@ -102,13 +222,16 @@ def compute_conviction_verdict(
     ask_share = dominant_ask / total
 
     ask_clean = dominant_ask >= opposing_ask * 2.0 and dominant_ask > 0
-    score = int(
-        np.clip(
-            skew * 45.0 + min(ask_share, 0.5) * 70.0 + good_quote_share * 25.0,
-            0,
-            100,
-        )
-    )
+    base_score = skew * 45.0 + min(ask_share, 0.5) * 70.0 + good_quote_share * 25.0
+
+    iv_bonus = 0
+    iv_note = "IV hist: N/A"
+    if iv_flow and iv_flow.get("has_history"):
+        if direction == "BULL":
+            iv_bonus = int(iv_flow.get("bonus", 0))
+        iv_note = f"IV flow: {iv_flow.get('label', 'MIXED')} ({iv_bonus:+d})"
+
+    score = int(np.clip(base_score + iv_bonus, 0, 100))
 
     if score >= high_conviction_score and ask_clean:
         verdict = f"HIGH CONVICTION {direction}"
@@ -124,9 +247,10 @@ def compute_conviction_verdict(
         "weighted_spread_pct": w_spread,
         "skew": skew,
         "ask_share": ask_share,
+        "iv_bonus": iv_bonus,
         "reason": (
             f"Skew {skew:.0%}, ask-share {ask_share:.0%}, "
-            f"good-quote {good_quote_share:.0%}, wtd spread {w_spread:.1f}%"
+            f"good-quote {good_quote_share:.0%}, wtd spread {w_spread:.1f}%, {iv_note}"
         ),
     }
 
@@ -196,6 +320,8 @@ def detect_institutional_move(
             "vol_oi",
             "notional",
             "aggressor",
+            "iv_chg",
+            "iv_regime",
         ]
         if c in inst_df.columns
     ]
@@ -378,6 +504,7 @@ def scan_unusual_options_alpaca(
 st.title("📊 Unusual Options Scanner")
 
 env_key, env_secret = get_credentials()
+iv_history = load_iv_history()
 
 with st.sidebar:
     st.header("Scanner Settings")
@@ -414,6 +541,15 @@ with st.sidebar:
     high_conv_score = st.slider("High Conviction Score Cutoff", 50, 95, 75, step=5)
 
     st.divider()
+    st.header("IV + Call Flow Settings")
+    iv_stable_band_pct = st.slider(
+        "IV Stable Band (± vol pts)", min_value=0.5, max_value=5.0, value=1.5, step=0.5
+    )
+    iv_max_chg_pct = st.slider(
+        "Max IV Change for Bullish IV (vol pts)", min_value=-3.0, max_value=5.0, value=1.5, step=0.5
+    )
+
+    st.divider()
     st.header("Institutional Move Check")
     min_inst_notional = st.number_input(
         "Min Contract Notional ($)", min_value=5_000, value=50_000, step=5_000
@@ -434,6 +570,13 @@ with st.sidebar:
         st.cache_data.clear()
         st.session_state.pop("scan_results", None)
         st.session_state.pop("scan_meta", None)
+        st.session_state.pop("scan_prev_iv_map", None)
+        st.session_state["iv_history"] = {}
+        try:
+            if IV_HISTORY_PATH.exists():
+                IV_HISTORY_PATH.unlink()
+        except Exception:
+            pass
         st.rerun()
 
 if run_btn:
@@ -453,8 +596,19 @@ if run_btn:
                     min_volume=int(min_volume),
                     min_vol_oi=float(min_vol_oi),
                 )
+                # Capture prior baseline BEFORE overwriting with current scan
+                prev_iv_map = dict(iv_history.get(ticker, {}))
                 st.session_state["scan_results"] = results
                 st.session_state["scan_meta"] = {"ticker": ticker, "spot": spot}
+                st.session_state["scan_prev_iv_map"] = prev_iv_map
+
+                if not results.empty and "iv" in results.columns:
+                    new_iv_map = {
+                        str(row["symbol"]): float(row["iv"])
+                        for _, row in results.dropna(subset=["iv"]).iterrows()
+                    }
+                    iv_history[ticker] = new_iv_map
+                    save_iv_history(iv_history)
             except Exception as e:
                 st.error(f"Scan failed: {e}")
 
@@ -464,6 +618,7 @@ if "scan_results" not in st.session_state:
 
 raw_results: pd.DataFrame = st.session_state["scan_results"]
 meta = st.session_state["scan_meta"]
+prev_iv_map: dict[str, float] = st.session_state.get("scan_prev_iv_map", {})
 
 st.subheader(f"{meta['ticker']}  •  Spot: ${meta['spot']:,.2f}")
 
@@ -484,6 +639,14 @@ if view_df.empty:
         "Toggle off Deep ITM exclusion or raise Max Spread %."
     )
     st.stop()
+
+# Compute IV change vs. prior scan baseline and call-buying alignment
+view_df, iv_flow = summarize_iv_call_flow(
+    view_df,
+    prev_iv_map=prev_iv_map,
+    stable_band=iv_stable_band_pct / 100.0,
+    max_iv_change=iv_max_chg_pct / 100.0,
+)
 
 # Summary Metrics, Legacy Bias, Gated Verdict & Institutional Move Check
 total_notional = view_df["notional"].sum()
@@ -511,6 +674,7 @@ conviction = compute_conviction_verdict(
     max_weighted_spread_pct=float(max_wtd_spread_pct),
     min_contracts=int(min_contracts_gate),
     high_conviction_score=int(high_conv_score),
+    iv_flow=iv_flow,
 )
 
 inst_move = detect_institutional_move(
@@ -520,7 +684,7 @@ inst_move = detect_institutional_move(
     maybe_notional_floor=float(maybe_notional_floor),
 )
 
-m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
+m1, m2, m3, m4, m5, m6, m7, m8 = st.columns(8)
 m1.metric("Flagged Contracts", f"{len(view_df)} / {len(raw_results)}")
 m2.metric("Filtered Notional", f"${total_notional:,.0f}")
 m3.metric("Call / Put Notional", f"${call_notional:,.0f} / ${put_notional:,.0f}")
@@ -528,12 +692,23 @@ m4.metric("Put/Call Notional", f"{pcr_notional:.2f}x" if pd.notna(pcr_notional) 
 m5.metric("Flow Bias (Ask Hits)", f"{bias} ({ask_hits})")
 m6.metric("Conviction Verdict", f"{conviction['verdict']} ({conviction['score']})")
 m7.metric(
+    "IV / Call Flow",
+    iv_flow["label"],
+    delta=f"{iv_flow['tracked_share']:.0%} call $" if iv_flow["has_history"] else "Run 2nd scan",
+)
+m8.metric(
     "Institutional Move",
     f"{inst_move['flag']} ({inst_move['direction']})" if inst_move["contracts"] else inst_move["flag"],
 )
 
+med_iv_chg_str = (
+    f"{iv_flow['median_iv_chg'] * 100:+.1f} pts"
+    if pd.notna(iv_flow["median_iv_chg"])
+    else "N/A"
+)
 st.caption(
     f"Verdict check: {conviction['reason']}  |  "
+    f"IV/Call check: median ΔIV {med_iv_chg_str}, rising-IV call share {iv_flow['rising_call_share']:.0%}  |  "
     f"Institutional check: {inst_move['reason']} "
     f"(n={inst_move['contracts']}, ${inst_move['notional']:,.0f}, ask={inst_move['ask_share']:.0%})  |  "
     f"Ask-side notional: Calls ${ask_call_notional:,.0f} vs. Puts ${ask_put_notional:,.0f}."
@@ -551,6 +726,7 @@ with st.expander("Top 5 Institutional-Size Prints", expanded=inst_move["flag"] i
                 "strike": st.column_config.NumberColumn("Strike", format="$%.2f"),
                 "vol_oi": st.column_config.NumberColumn("Vol/OI", format="%.2f"),
                 "notional": st.column_config.NumberColumn("Est. Notional", format="$%.0f"),
+                "iv_chg": st.column_config.NumberColumn("ΔIV", format="%+.2%"),
             },
         )
 
@@ -573,6 +749,8 @@ with tab_table:
             "notional": st.column_config.NumberColumn("Est. Notional (Mid)", format="$%.0f"),
             "notional_last": st.column_config.NumberColumn("Est. Notional (Last)", format="$%.0f"),
             "iv": st.column_config.NumberColumn("IV", format="%.2%"),
+            "prev_iv": st.column_config.NumberColumn("Prev IV", format="%.2%"),
+            "iv_chg": st.column_config.NumberColumn("ΔIV", format="%+.2%"),
             "delta": st.column_config.NumberColumn("Delta", format="%.3f"),
         },
     )
@@ -651,6 +829,7 @@ with tab_charts:
             "side": view_df["side"].astype(str),
             "symbol": view_df["symbol"].astype(str),
             "strike": pd.to_numeric(view_df["strike"], errors="coerce").astype("float64"),
+            "iv_regime": view_df["iv_regime"].astype(str),
         }
     ).dropna(subset=["moneyness_pct", "notional"])
 
@@ -672,10 +851,11 @@ with tab_charts:
                 tooltip=[
                     "symbol:N",
                     "side:N",
+                    "iv_regime:N",
                     alt.Tooltip("strike:Q", format=".2f"),
                     alt.Tooltip("moneyness_pct:Q", format=".2f"),
                     alt.Tooltip("vol_oi:Q", format=".2f"),
-                    alt.Tooltip("notional:Q", format=".0f"),
+                    alt.Tooltip("notional:Q", format="$,.0f"),
                 ],
             )
             .properties(height=340)
