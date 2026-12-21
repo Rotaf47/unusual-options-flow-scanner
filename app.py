@@ -787,7 +787,7 @@ iv_history = load_iv_history()
 
 with st.sidebar:
     st.header("Scanner Settings")
-    ticker = st.text_input("Underlying Ticker", value="PEP").upper().strip()
+    ticker = st.text_input("Underlying Ticker", value="SPY").upper().strip()
     run_btn = st.button("Run Scan", type="primary", use_container_width=True)
     reset_btn = st.button("Clear Cache / Reset", use_container_width=True)
 
