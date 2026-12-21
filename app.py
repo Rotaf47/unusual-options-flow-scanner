@@ -1,6 +1,7 @@
 import json
 import os
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import altair as alt
@@ -18,8 +19,12 @@ from alpaca.data.historical.stock import (
 from alpaca.data.requests import OptionBarsRequest, OptionChainRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import AssetStatus
-from alpaca.trading.requests import GetOptionContractsRequest
+from alpaca.trading.enums import AssetStatus, OrderSide, TimeInForce
+from alpaca.trading.requests import (
+    GetOptionContractsRequest,
+    LimitOrderRequest,
+    MarketOrderRequest,
+)
 
 load_dotenv()
 
@@ -50,6 +55,16 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+
+@dataclass
+class RiskLimits:
+    max_contracts_per_order: int = 1
+    max_order_dollars: float = 1_000.0
+    max_spread_pct: float = 15.0
+    max_open_positions: int = 5
+    cooldown_minutes: int = 30
+    require_high_conviction: bool = True
 
 
 def get_credentials() -> tuple[str, str]:
@@ -462,6 +477,125 @@ def detect_institutional_move(
     }
 
 
+def check_optimal_cards(
+    view_df: pd.DataFrame,
+    conviction: dict,
+    inst_move: dict,
+    iv_flow: dict,
+    rvol_val: float,
+    min_rvol_confirm: float,
+) -> tuple[bool, str | None, list[str]]:
+    """Return (is_optimal, target_side, reasons_if_blocked) based on all summary card conditions."""
+    reasons: list[str] = []
+    verdict = str(conviction.get("verdict", ""))
+    target_side: str | None = None
+
+    if verdict == "HIGH CONVICTION BULL":
+        target_side = "CALL"
+    elif verdict == "HIGH CONVICTION BEAR":
+        target_side = "PUT"
+    else:
+        reasons.append(f"Conviction Verdict is '{verdict}' (requires HIGH CONVICTION)")
+
+    inst_flag = str(inst_move.get("flag", "NO"))
+    inst_dir = str(inst_move.get("direction", "NONE"))
+    expected_dir = "CALLS" if target_side == "CALL" else "PUTS"
+    if inst_flag != "YES":
+        reasons.append(f"Institutional Move is '{inst_flag}' (requires YES)")
+    elif target_side and inst_dir != expected_dir:
+        reasons.append(f"Institutional Move direction '{inst_dir}' conflicts with {verdict}")
+
+    if pd.notna(rvol_val) and float(rvol_val) < float(min_rvol_confirm):
+        reasons.append(f"Equity RVOL {rvol_val:.2f}x < {min_rvol_confirm:.2f}x")
+
+    if target_side == "CALL" and iv_flow.get("has_history") and not iv_flow.get("confirmed"):
+        reasons.append(f"IV / Call Flow is '{iv_flow.get('label')}' (requires CONFIRMED)")
+
+    if target_side:
+        side_df = view_df[
+            (view_df["side"] == target_side)
+            & (view_df["quote_quality"].isin(["TIGHT", "MODERATE"]))
+        ]
+        if side_df.empty:
+            reasons.append(f"No {target_side} contracts with TIGHT/MODERATE quote quality")
+
+    return (len(reasons) == 0), target_side, reasons
+
+
+def check_trade_gates(
+    trading_client: TradingClient,
+    row: pd.Series,
+    conviction: dict,
+    limits: RiskLimits,
+    recent_orders: dict[str, datetime],
+    ref_price_override: float | None = None,
+) -> tuple[bool, str]:
+    verdict = str(conviction.get("verdict", ""))
+    if limits.require_high_conviction and not verdict.startswith("HIGH CONVICTION"):
+        return False, f"Conviction gate blocked: {verdict}"
+
+    quote_quality = str(row.get("quote_quality", ""))
+    spread_pct = float(row.get("spread_pct", 999.0))
+    if quote_quality not in ("TIGHT", "MODERATE") or pd.isna(spread_pct) or spread_pct > limits.max_spread_pct:
+        return False, f"Quote/spread gate blocked ({quote_quality}, {spread_pct:.1f}%)"
+
+    symbol = str(row["symbol"])
+    last_ts = recent_orders.get(symbol)
+    if last_ts is not None:
+        elapsed_min = (datetime.now(timezone.utc) - last_ts).total_seconds() / 60.0
+        if elapsed_min < limits.cooldown_minutes:
+            return False, f"Cooldown active for {symbol} ({elapsed_min:.0f}m < {limits.cooldown_minutes}m)"
+
+    positions = trading_client.get_all_positions()
+    if len(positions) >= limits.max_open_positions:
+        return False, f"Max open positions reached ({len(positions)}/{limits.max_open_positions})"
+
+    account = trading_client.get_account()
+    buying_power = float(account.buying_power)
+    ask = float(row.get("ask", 0.0))
+    mid = float(row.get("mid", 0.0))
+    ref_price = ref_price_override if ref_price_override is not None else (ask if ask > 0 else mid)
+    est_cost = ref_price * 100.0 * limits.max_contracts_per_order
+
+    if ref_price <= 0:
+        return False, "Missing valid ask/mid price"
+    if est_cost > limits.max_order_dollars:
+        return False, f"Est. cost ${est_cost:,.0f} exceeds cap ${limits.max_order_dollars:,.0f}"
+    if est_cost > buying_power:
+        return False, f"Insufficient buying power (${buying_power:,.0f} < ${est_cost:,.0f})"
+
+    return True, "OK"
+
+
+def submit_option_order(
+    trading_client: TradingClient,
+    symbol: str,
+    qty: int,
+    side: OrderSide = OrderSide.BUY,
+    order_type: str = "limit",
+    limit_price: float | None = None,
+    time_in_force: TimeInForce = TimeInForce.DAY,
+):
+    if order_type == "limit":
+        if limit_price is None or limit_price <= 0:
+            raise ValueError("Limit order requires a positive limit_price.")
+        req = LimitOrderRequest(
+            symbol_or_symbols=symbol,
+            qty=qty,
+            side=side,
+            time_in_force=time_in_force,
+            limit_price=round(float(limit_price), 2),
+        )
+    else:
+        req = MarketOrderRequest(
+            symbol_or_symbols=symbol,
+            qty=qty,
+            side=side,
+            time_in_force=time_in_force,
+        )
+    return trading_client.submit_order(order_data=req)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def scan_unusual_options_alpaca(
     api_key: str,
@@ -627,6 +761,7 @@ def scan_unusual_options_alpaca(
         "last_price",
         "bid",
         "ask",
+        "mid",
         "spread_pct",
         "quote_quality",
         "day_volume",
@@ -893,6 +1028,126 @@ with st.expander("Top 5 Institutional-Size Prints", expanded=inst_move["flag"] i
             },
         )
 
+# Conditional Execution Desk (visible ONLY when all card conditions are optimal)
+is_optimal, target_side, blocked_reasons = check_optimal_cards(
+    view_df=view_df,
+    conviction=conviction,
+    inst_move=inst_move,
+    iv_flow=iv_flow,
+    rvol_val=rvol_val,
+    min_rvol_confirm=float(min_rvol_confirm),
+)
+
+if is_optimal and target_side is not None and api_key and secret_key:
+    st.divider()
+    st.subheader(f"Execution Desk — Optimal {target_side} Setup Detected")
+    try:
+        trade_client = TradingClient(api_key=api_key, secret_key=secret_key, paper=paper)
+        acct = trade_client.get_account()
+        buying_power = float(acct.buying_power)
+
+        c_a, c_b, c_c = st.columns(3)
+        c_a.metric("Mode", "PAPER" if paper else "LIVE ⚠️")
+        c_b.metric("Buying Power", f"${buying_power:,.2f}")
+        c_c.metric("Equity", f"${float(acct.equity):,.2f}")
+
+        st.session_state.setdefault("recent_orders", {})
+        st.session_state.setdefault("order_log", [])
+
+        ex1, ex2, ex3, ex4 = st.columns(4)
+        with ex1:
+            kill_switch = st.toggle("Kill Switch (Block Orders)", value=False)
+        with ex2:
+            max_qty_cap = int(st.number_input("Max Contracts Cap", min_value=1, max_value=25, value=5, step=1))
+        with ex3:
+            max_dollars = float(st.number_input("Max Order Cost ($)", min_value=50.0, value=1000.0, step=50.0))
+        with ex4:
+            max_ord_spread = float(st.slider("Max Spread %", 1.0, 50.0, 15.0, step=0.5))
+
+        eligible_df = view_df[
+            (view_df["side"] == target_side)
+            & (view_df["quote_quality"].isin(["TIGHT", "MODERATE"]))
+        ].copy()
+
+        selected_sym = st.selectbox(
+            f"Candidate {target_side} Contract",
+            options=eligible_df["symbol"].tolist(),
+        )
+        selected_row = eligible_df[eligible_df["symbol"] == selected_sym].iloc[0]
+
+        use_limit = st.toggle("Use Limit Order (Mid / Ask)", value=True)
+        raw_ref = float(
+            selected_row["mid"] if selected_row["mid"] > 0 else selected_row["ask"]
+        )
+        auto_limit_price = round(max(0.01, raw_ref), 2)
+        contract_cost = auto_limit_price * 100.0
+
+        max_by_budget = int(max_dollars // contract_cost) if contract_cost > 0 else 0
+        max_by_bp = int((buying_power * 0.95) // contract_cost) if contract_cost > 0 else 0
+        auto_qty = min(max_qty_cap, max_by_budget, max_by_bp)
+
+        auto_trade_value = auto_qty * contract_cost
+        size_ok = auto_qty >= 1 and contract_cost <= min(max_dollars, buying_power * 0.95)
+
+        s1, s2, s3 = st.columns(3)
+        s1.metric("Auto Qty", f"{auto_qty}" if size_ok else "0 (Over Cap)")
+        s2.metric("Auto Limit", f"${auto_limit_price:.2f}")
+        s3.metric("Est. Trade Value", f"${auto_trade_value:,.2f}")
+
+        limits = RiskLimits(
+            max_contracts_per_order=max(1, auto_qty),
+            max_order_dollars=max_dollars,
+            max_spread_pct=max_ord_spread,
+            require_high_conviction=True,
+        )
+        ok, gate_msg = check_trade_gates(
+            trade_client,
+            selected_row,
+            conviction,
+            limits,
+            st.session_state["recent_orders"],
+            ref_price_override=auto_limit_price,
+        )
+        gates_ok = ok and size_ok
+        st.caption(
+            f"Pre-trade gate status: {gate_msg if size_ok else '1 contract exceeds Max Order Cost or Buying Power'}"
+        )
+
+        if st.button(
+            f"BUY {max(1, auto_qty)}x {selected_sym} (~${auto_trade_value:,.0f})",
+            type="primary",
+            disabled=kill_switch or not gates_ok,
+        ):
+            order = submit_option_order(
+                trading_client=trade_client,
+                symbol=selected_sym,
+                qty=auto_qty,
+                side=OrderSide.BUY,
+                order_type="limit" if use_limit else "market",
+                limit_price=auto_limit_price if use_limit else None,
+            )
+            st.session_state["recent_orders"][selected_sym] = datetime.now(timezone.utc)
+            st.session_state["order_log"].append(
+                {
+                    "time": datetime.now(timezone.utc).isoformat(),
+                    "symbol": selected_sym,
+                    "qty": auto_qty,
+                    "est_value": round(auto_trade_value, 2),
+                    "id": str(order.id),
+                    "status": str(order.status),
+                }
+            )
+            st.success(f"Submitted {auto_qty}x {selected_sym} @ ${auto_limit_price:.2f} (id={order.id})")
+
+        if st.session_state["order_log"]:
+            st.dataframe(
+                pd.DataFrame(st.session_state["order_log"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+    except Exception as e:
+        st.error(f"Execution Desk unavailable: {e}")
+
 # Tabs
 tab_table, tab_charts = st.tabs(["Flow Table", "Charts"])
 
@@ -907,6 +1162,7 @@ with tab_table:
             "last_price": st.column_config.NumberColumn("Last", format="$%.2f"),
             "bid": st.column_config.NumberColumn("Bid", format="$%.2f"),
             "ask": st.column_config.NumberColumn("Ask", format="$%.2f"),
+            "mid": st.column_config.NumberColumn("Mid", format="$%.2f"),
             "spread_pct": st.column_config.NumberColumn("Spread %", format="%.1f%%"),
             "vol_oi": st.column_config.NumberColumn("Vol/OI", format="%.2f"),
             "notional": st.column_config.NumberColumn("Est. Notional (Mid)", format="$%.0f"),
