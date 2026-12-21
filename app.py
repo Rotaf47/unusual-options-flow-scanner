@@ -788,6 +788,9 @@ iv_history = load_iv_history()
 with st.sidebar:
     st.header("Scanner Settings")
     ticker = st.text_input("Underlying Ticker", value="PEP").upper().strip()
+    run_btn = st.button("Run Scan", type="primary", use_container_width=True)
+    reset_btn = st.button("Clear Cache / Reset", use_container_width=True)
+
     days_to_expiry_max = st.slider("Max Days to Expiry", min_value=7, max_value=180, value=45)
     min_volume = st.number_input("Min Daily Volume", min_value=1, value=100, step=50)
     min_vol_oi = st.number_input("Min Vol / OI Ratio", min_value=0.1, value=1.5, step=0.25)
@@ -849,19 +852,18 @@ with st.sidebar:
         api_key = st.text_input("API Key", value=env_key, type="password")
         secret_key = st.text_input("Secret Key", value=env_secret, type="password")
 
-    run_btn = st.button("Run Scan", type="primary", use_container_width=True)
-    if st.button("Clear Cache / Reset", use_container_width=True):
-        st.cache_data.clear()
-        st.session_state.pop("scan_results", None)
-        st.session_state.pop("scan_meta", None)
-        st.session_state.pop("scan_prev_iv_map", None)
-        st.session_state["iv_history"] = {}
-        try:
-            if IV_HISTORY_PATH.exists():
-                IV_HISTORY_PATH.unlink()
-        except Exception:
-            pass
-        st.rerun()
+if reset_btn:
+    st.cache_data.clear()
+    st.session_state.pop("scan_results", None)
+    st.session_state.pop("scan_meta", None)
+    st.session_state.pop("scan_prev_iv_map", None)
+    st.session_state["iv_history"] = {}
+    try:
+        if IV_HISTORY_PATH.exists():
+            IV_HISTORY_PATH.unlink()
+    except Exception:
+        pass
+    st.rerun()
 
 if run_btn:
     if not api_key or not secret_key:
