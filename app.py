@@ -52,6 +52,9 @@ st.markdown(
     [data-testid="stMetricDelta"] {
         font-size: 0.85rem !important;
     }
+    input[aria-label="Underlying Ticker"] {
+        text-transform: uppercase;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -801,7 +804,19 @@ iv_history = load_iv_history()
 
 with st.sidebar:
     st.header("Scanner Settings")
-    ticker = st.text_input("Underlying Ticker", value="SPY").upper().strip()
+
+    def _force_uppercase_ticker() -> None:
+        raw = st.session_state.get("ticker_input", "")
+        st.session_state["ticker_input"] = "".join(
+            ch for ch in raw.upper() if ch.isalpha() or ch in ".-"
+        )
+
+    ticker = st.text_input(
+        "Underlying Ticker",
+        value="SPY",
+        key="ticker_input",
+        on_change=_force_uppercase_ticker,
+    ).strip()
     run_btn = st.button("Run Scan", type="primary", use_container_width=True)
     reset_btn = st.button("Clear Cache / Reset", use_container_width=True)
 
