@@ -26,7 +26,8 @@ from alpaca.trading.requests import (
     MarketOrderRequest,
 )
 
-load_dotenv()
+ENV_PATH = Path(__file__).with_name(".env")
+load_dotenv(ENV_PATH, override=True)
 
 IV_HISTORY_PATH = Path(".iv_history.json")
 
@@ -69,13 +70,23 @@ class RiskLimits:
 
 def get_credentials() -> tuple[str, str]:
     """Load Alpaca keys from environment/.env first, falling back to st.secrets."""
-    api_key = os.getenv("ALPACA_API_KEY", "")
-    secret_key = os.getenv("ALPACA_SECRET_KEY", "")
+    api_key = os.getenv("ALPACA_API_KEY", "").strip()
+    secret_key = os.getenv("ALPACA_SECRET_KEY", "").strip()
     if not api_key and "ALPACA_API_KEY" in st.secrets:
-        api_key = st.secrets["ALPACA_API_KEY"]
+        api_key = str(st.secrets["ALPACA_API_KEY"]).strip()
     if not secret_key and "ALPACA_SECRET_KEY" in st.secrets:
-        secret_key = st.secrets["ALPACA_SECRET_KEY"]
+        secret_key = str(st.secrets["ALPACA_SECRET_KEY"]).strip()
     return api_key, secret_key
+
+
+def format_alpaca_error(err: Exception, context: str) -> str:
+    msg = str(err)
+    if "401 Authorization Required" in msg or "<html" in msg.lower():
+        return (
+            f"{context} failed with HTTP 401 (nginx). Check ALPACA_API_KEY / "
+            "ALPACA_SECRET_KEY in Streamlit Secrets and confirm the Paper/Live toggle matches."
+        )
+    return f"{context}: {msg}"
 
 
 def load_iv_history() -> dict[str, dict[str, float]]:
@@ -539,7 +550,7 @@ def check_trade_gates(
     if quote_quality not in ("TIGHT", "MODERATE") or pd.isna(spread_pct) or spread_pct > limits.max_spread_pct:
         return False, f"Quote/spread gate blocked ({quote_quality}, {spread_pct:.1f}%)"
 
-    symbol = str(row["symbol"])
+    symbol = str(row["symbol"]).strip().upper()
     last_ts = recent_orders.get(symbol)
     if last_ts is not None:
         elapsed_min = (datetime.now(timezone.utc) - last_ts).total_seconds() / 60.0
@@ -576,20 +587,23 @@ def submit_option_order(
     limit_price: float | None = None,
     time_in_force: TimeInForce = TimeInForce.DAY,
 ):
+    clean_symbol = symbol.strip().upper()
+    if not clean_symbol:
+        raise ValueError("Option symbol is required.")
     if order_type == "limit":
         if limit_price is None or limit_price <= 0:
             raise ValueError("Limit order requires a positive limit_price.")
         req = LimitOrderRequest(
-            symbol_or_symbols=symbol,
-            qty=qty,
+            symbol=clean_symbol,
+            qty=int(qty),
             side=side,
             time_in_force=time_in_force,
             limit_price=round(float(limit_price), 2),
         )
     else:
         req = MarketOrderRequest(
-            symbol_or_symbols=symbol,
-            qty=qty,
+            symbol=clean_symbol,
+            qty=int(qty),
             side=side,
             time_in_force=time_in_force,
         )
@@ -849,8 +863,8 @@ with st.sidebar:
     )
 
     with st.expander("API Credentials", expanded=not (env_key and env_secret)):
-        api_key = st.text_input("API Key", value=env_key, type="password")
-        secret_key = st.text_input("Secret Key", value=env_secret, type="password")
+        api_key = st.text_input("API Key", value=env_key, type="password").strip()
+        secret_key = st.text_input("Secret Key", value=env_secret, type="password").strip()
 
 if reset_btn:
     st.cache_data.clear()
@@ -867,7 +881,7 @@ if reset_btn:
 
 if run_btn:
     if not api_key or not secret_key:
-        st.error("Please provide your API Key and Secret Key in the sidebar or `.env` file.")
+        st.error("Please provide your API Key and Secret Key in the sidebar or Streamlit Secrets.")
     elif not ticker:
         st.error("Please enter a valid underlying ticker.")
     else:
@@ -896,7 +910,7 @@ if run_btn:
                     iv_history[ticker] = new_iv_map
                     save_iv_history(iv_history)
             except Exception as e:
-                st.error(f"Scan failed: {e}")
+                st.error(format_alpaca_error(e, "Scan failed"))
 
 if "scan_results" not in st.session_state:
     st.info("Configure your filters in the sidebar and click **Run Scan** to pull unusual options activity.")
@@ -1047,7 +1061,13 @@ if is_optimal and target_side is not None and api_key and secret_key:
         trade_client = TradingClient(api_key=api_key, secret_key=secret_key, paper=paper)
         acct = trade_client.get_account()
         buying_power = float(acct.buying_power)
+    except Exception as e:
+        st.error(format_alpaca_error(e, "Execution Desk account check failed"))
+        trade_client = None
+        acct = None
+        buying_power = 0.0
 
+    if trade_client is not None and acct is not None:
         c_a, c_b, c_c = st.columns(3)
         c_a.metric("Mode", "PAPER" if paper else "LIVE ⚠️")
         c_b.metric("Buying Power", f"${buying_power:,.2f}")
@@ -1102,44 +1122,52 @@ if is_optimal and target_side is not None and api_key and secret_key:
             max_spread_pct=max_ord_spread,
             require_high_conviction=True,
         )
-        ok, gate_msg = check_trade_gates(
-            trade_client,
-            selected_row,
-            conviction,
-            limits,
-            st.session_state["recent_orders"],
-            ref_price_override=auto_limit_price,
-        )
-        gates_ok = ok and size_ok
-        st.caption(
-            f"Pre-trade gate status: {gate_msg if size_ok else '1 contract exceeds Max Order Cost or Buying Power'}"
-        )
+        try:
+            ok, gate_msg = check_trade_gates(
+                trade_client,
+                selected_row,
+                conviction,
+                limits,
+                st.session_state["recent_orders"],
+                ref_price_override=auto_limit_price,
+            )
+            gates_ok = ok and size_ok
+            st.caption(
+                f"Pre-trade gate status: {gate_msg if size_ok else '1 contract exceeds Max Order Cost or Buying Power'}"
+            )
+        except Exception as e:
+            gates_ok = False
+            st.error(format_alpaca_error(e, "Pre-trade gate check failed"))
 
         if st.button(
             f"BUY {max(1, auto_qty)}x {selected_sym} (~${auto_trade_value:,.0f})",
             type="primary",
             disabled=kill_switch or not gates_ok,
         ):
-            order = submit_option_order(
-                trading_client=trade_client,
-                symbol=selected_sym,
-                qty=auto_qty,
-                side=OrderSide.BUY,
-                order_type="limit" if use_limit else "market",
-                limit_price=auto_limit_price if use_limit else None,
-            )
-            st.session_state["recent_orders"][selected_sym] = datetime.now(timezone.utc)
-            st.session_state["order_log"].append(
-                {
-                    "time": datetime.now(timezone.utc).isoformat(),
-                    "symbol": selected_sym,
-                    "qty": auto_qty,
-                    "est_value": round(auto_trade_value, 2),
-                    "id": str(order.id),
-                    "status": str(order.status),
-                }
-            )
-            st.success(f"Submitted {auto_qty}x {selected_sym} @ ${auto_limit_price:.2f} (id={order.id})")
+            try:
+                order = submit_option_order(
+                    trading_client=trade_client,
+                    symbol=selected_sym,
+                    qty=auto_qty,
+                    side=OrderSide.BUY,
+                    order_type="limit" if use_limit else "market",
+                    limit_price=auto_limit_price if use_limit else None,
+                )
+                clean_sym = selected_sym.strip().upper()
+                st.session_state["recent_orders"][clean_sym] = datetime.now(timezone.utc)
+                st.session_state["order_log"].append(
+                    {
+                        "time": datetime.now(timezone.utc).isoformat(),
+                        "symbol": clean_sym,
+                        "qty": auto_qty,
+                        "est_value": round(auto_trade_value, 2),
+                        "id": str(order.id),
+                        "status": str(order.status),
+                    }
+                )
+                st.success(f"Submitted {auto_qty}x {clean_sym} @ ${auto_limit_price:.2f} (id={order.id})")
+            except Exception as e:
+                st.error(format_alpaca_error(e, "Order submission failed"))
 
         if st.session_state["order_log"]:
             st.dataframe(
@@ -1147,8 +1175,6 @@ if is_optimal and target_side is not None and api_key and secret_key:
                 use_container_width=True,
                 hide_index=True,
             )
-    except Exception as e:
-        st.error(f"Execution Desk unavailable: {e}")
 
 # Tabs
 tab_table, tab_charts = st.tabs(["Flow Table", "Charts"])
