@@ -24,7 +24,7 @@ from alpaca.trading.requests import GetOptionContractsRequest
 ENV_PATH = Path(__file__).with_name(".env")
 load_dotenv(ENV_PATH, override=True)
 
-st.set_page_config(page_title="Ticker Snatcher", page_icon="🎯", layout="wide")
+st.set_page_config(page_title="Top Gainers Snatcher", page_icon="🎯", layout="wide")
 
 DEFAULT_FALLBACK_TICKERS = [
     "SPY", "QQQ", "IWM", "SMH", "XLF", "NVDA", "TSLA", "AMD",
