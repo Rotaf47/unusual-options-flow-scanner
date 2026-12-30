@@ -69,7 +69,7 @@ def require_password() -> None:
     if st.session_state.get("auth_ok") is True:
         return
 
-    st.title("🔒 Top Gainers Snatcher")
+    st.title("🎯 Top Gainers Snatcher")
     st.caption("Authentication required.")
 
     with st.form("password_gate", clear_on_submit=False):
