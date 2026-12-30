@@ -340,7 +340,6 @@ def run_snatcher(args: argparse.Namespace, log_fn=print, st_module=None) -> tupl
         log_fn(f"[info] Using fallback watchlist ({len(actives)} tickers).")
 
     diag: dict = {
-        "cwd": str(Path.cwd().resolve()),
         "source_used": source_used,
         "actives_count": len(actives),
         "rvol_fetched": 0,
@@ -351,12 +350,10 @@ def run_snatcher(args: argparse.Namespace, log_fn=print, st_module=None) -> tupl
     }
 
     if not actives:
-        args.out_json.write_text(json.dumps(diag, indent=2), encoding="utf-8")
         return pd.DataFrame(), diag
 
     rvol_df = fetch_rvol_table(stock_client, actives, lookback_days=args.rvol_lookback)
     if rvol_df.empty:
-        args.out_json.write_text(json.dumps(diag, indent=2), encoding="utf-8")
         return pd.DataFrame(), diag
 
     diag["rvol_fetched"] = int(len(rvol_df))
@@ -385,7 +382,6 @@ def run_snatcher(args: argparse.Namespace, log_fn=print, st_module=None) -> tupl
 
     diag["scored_count"] = len(rows)
     if not rows:
-        args.out_json.write_text(json.dumps(diag, indent=2), encoding="utf-8")
         return pd.DataFrame(), diag
 
     df = pd.DataFrame(rows).sort_values(
@@ -395,16 +391,11 @@ def run_snatcher(args: argparse.Namespace, log_fn=print, st_module=None) -> tupl
     allowed_tiers = {"MATCH", "NEAR_MATCH"} if args.include_near else {"MATCH"}
     picked = df[df["tier"].isin(allowed_tiers)]["ticker"].tolist()
     diag["picked"] = picked
-
-    args.out_txt.write_text("\n".join(picked) + ("\n" if picked else ""), encoding="utf-8")
-    args.out_json.write_text(json.dumps(df.to_dict(orient="records"), indent=2), encoding="utf-8")
-    df.to_csv(args.out_csv, index=False)
-    log_fn(f"Saved {len(picked)} tickers -> {args.out_txt} | CWD: {Path.cwd().resolve()}")
     return df, diag
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Snatch most-active Alpaca tickers matching the options scanner.")
+    p = argparse.ArgumentParser(description="Display most-active Alpaca tickers matching the options scanner.")
     p.add_argument("--top", type=int, default=30)
     p.add_argument("--live", action="store_true", help="Use live trading endpoint instead of paper")
     p.add_argument("--no-fallback", dest="fallback_watchlist", action="store_false", default=True)
@@ -422,9 +413,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--yes-notional-floor", type=float, default=250_000.0)
     p.add_argument("--max-order-dollars", type=float, default=1_000.0)
     p.add_argument("--include-near", action="store_true")
-    p.add_argument("--out-txt", type=Path, default=Path("matching_tickers.txt"))
-    p.add_argument("--out-json", type=Path, default=Path("snatched_tickers.json"))
-    p.add_argument("--out-csv", type=Path, default=Path("snatched_tickers.csv"))
     args, _ = p.parse_known_args()
     return args
 
@@ -433,10 +421,11 @@ def main() -> None:
     args = parse_args()
     df, diag = run_snatcher(args, log_fn=print, st_module=None)
     if df.empty:
-        print("No tickers matched. Diagnostics written to", args.out_json)
+        print("No tickers matched.")
         print(json.dumps(diag, indent=2))
         return
     print(df.to_string(index=False))
+    print("\nMatched tickers:", ", ".join(diag["picked"]) if diag["picked"] else "None")
 
 
 def run_streamlit_app() -> None:
@@ -478,9 +467,6 @@ def run_streamlit_app() -> None:
         yes_notional_floor=250_000.0,
         max_order_dollars=1_000.0,
         include_near=bool(include_near),
-        out_txt=Path("matching_tickers.txt"),
-        out_json=Path("snatched_tickers.json"),
-        out_csv=Path("snatched_tickers.csv"),
     )
 
     logs: list[str] = []
@@ -499,23 +485,9 @@ def run_streamlit_app() -> None:
         st.json(diag)
         return
 
-    allowed = {"MATCH", "NEAR_MATCH"} if include_near else {"MATCH"}
-    picked = df[df["tier"].isin(allowed)]["ticker"].tolist()
+    picked = diag.get("picked", [])
     st.success(f"Matched tickers: {', '.join(picked) if picked else 'None'}")
     st.dataframe(df, use_container_width=True, hide_index=True)
-
-    st.download_button(
-        "Download matching_tickers.txt",
-        data=("\n".join(picked) + ("\n" if picked else "")).encode("utf-8"),
-        file_name="matching_tickers.txt",
-        mime="text/plain",
-    )
-    st.download_button(
-        "Download snatched_tickers.csv",
-        data=df.to_csv(index=False).encode("utf-8"),
-        file_name="snatched_tickers.csv",
-        mime="text/csv",
-    )
 
 
 if __name__ == "__main__":
