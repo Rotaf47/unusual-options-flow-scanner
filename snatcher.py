@@ -28,20 +28,6 @@ load_dotenv(ENV_PATH, override=True)
 
 st.set_page_config(page_title="Options Top Gainers Snatcher", page_icon="🎯", layout="wide")
 
-st.markdown(
-    """
-    <style>
-    [data-testid="stHeading"] h1,
-    h1 {
-        font-size: 2.15rem !important;
-        line-height: 1.2 !important;
-        font-weight: 700 !important;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
 DEFAULT_FALLBACK_TICKERS = [
     "SPY", "QQQ", "IWM", "SMH", "XLF", "NVDA", "TSLA", "AMD",
     "AAPL", "MSFT", "META", "AMZN", "PLTR", "SOFI", "COIN", "MSTR",
