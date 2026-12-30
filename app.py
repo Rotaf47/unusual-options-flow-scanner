@@ -98,7 +98,7 @@ def require_password() -> None:
     if st.session_state.get("auth_ok") is True:
         return
 
-    st.title("🔒 Unusual Options Scanner")
+    st.title("📊 Unusual Options Scanner")
     st.caption("Authentication required.")
 
     with st.form("password_gate", clear_on_submit=False):
