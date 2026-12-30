@@ -505,7 +505,7 @@ def run_snatcher(args: argparse.Namespace) -> tuple[pd.DataFrame, pd.DataFrame, 
 
 
 # --- Direct Streamlit Entrypoint ---
-st.title("🎯 Ticker Snatcher")
+st.title("🎯 Top Gainers Snatcher")
 st.caption("In-memory scanner discovery (no files saved) with per-ticker skip diagnostics.")
 
 with st.sidebar:
