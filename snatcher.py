@@ -574,7 +574,7 @@ def run_snatcher(args: argparse.Namespace) -> tuple[pd.DataFrame, pd.DataFrame, 
 require_password()
 
 st.title("🎯 Options Top Gainers Snatcher")
-st.caption("In-memory scanner discovery (no files saved) with per-ticker skip diagnostics.")
+st.caption("Intraday Most Actives, RVOL, and institutional options-flow screening with full skip telemetry.")
 
 with st.sidebar:
     if st.button("Lock", use_container_width=True):
