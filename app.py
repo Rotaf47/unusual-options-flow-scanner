@@ -1,4 +1,6 @@
-!import json
+import hashlib
+import hmac
+import json
 import os
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -61,6 +63,64 @@ st.markdown(
 )
 
 
+def _get_secret_or_env(name: str) -> str:
+    val = os.getenv(name, "").strip()
+    if val:
+        return val
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _verify_password(entered: str) -> tuple[bool, str]:
+    """Verify against APP_PASSWORD_SHA256 (preferred) or APP_PASSWORD."""
+    expected_hash = _get_secret_or_env("APP_PASSWORD_SHA256").lower()
+    expected_plain = _get_secret_or_env("APP_PASSWORD")
+
+    if expected_hash:
+        entered_hash = hashlib.sha256(entered.encode("utf-8")).hexdigest().lower()
+        return hmac.compare_digest(entered_hash, expected_hash), ""
+
+    if expected_plain:
+        return hmac.compare_digest(entered, expected_plain), ""
+
+    return False, (
+        "No password configured. Set `APP_PASSWORD` or `APP_PASSWORD_SHA256` "
+        "in `.env`, environment variables, or Streamlit Secrets."
+    )
+
+
+def require_password() -> None:
+    """Block access to the app until a valid password is entered."""
+    if st.session_state.get("auth_ok") is True:
+        return
+
+    st.title("🔒 Unusual Options Scanner")
+    st.caption("Authentication required.")
+
+    with st.form("password_gate", clear_on_submit=False):
+        pwd = st.text_input("Password", type="password", placeholder="Enter password")
+        submitted = st.form_submit_button("Unlock", type="primary")
+
+    if not submitted:
+        st.stop()
+
+    ok, config_err = _verify_password(pwd)
+    if config_err:
+        st.error(config_err)
+        st.stop()
+
+    if ok:
+        st.session_state["auth_ok"] = True
+        st.rerun()
+    else:
+        st.error("Invalid password.")
+        st.stop()
+
+
 @dataclass
 class RiskLimits:
     max_contracts_per_order: int = 1
@@ -73,12 +133,8 @@ class RiskLimits:
 
 def get_credentials() -> tuple[str, str]:
     """Load Alpaca keys from environment/.env first, falling back to st.secrets."""
-    api_key = os.getenv("ALPACA_API_KEY", "").strip()
-    secret_key = os.getenv("ALPACA_SECRET_KEY", "").strip()
-    if not api_key and "ALPACA_API_KEY" in st.secrets:
-        api_key = str(st.secrets["ALPACA_API_KEY"]).strip()
-    if not secret_key and "ALPACA_SECRET_KEY" in st.secrets:
-        secret_key = str(st.secrets["ALPACA_SECRET_KEY"]).strip()
+    api_key = _get_secret_or_env("ALPACA_API_KEY")
+    secret_key = _get_secret_or_env("ALPACA_SECRET_KEY")
     return api_key, secret_key
 
 
@@ -797,12 +853,18 @@ def scan_unusual_options_alpaca(
 
 
 # --- UI Layout ---
+require_password()
+
 st.title("📊 Unusual Options Scanner")
 
 env_key, env_secret = get_credentials()
 iv_history = load_iv_history()
 
 with st.sidebar:
+    if st.button("Lock", use_container_width=True):
+        st.session_state["auth_ok"] = False
+        st.rerun()
+
     st.header("Scanner Settings")
 
     def _force_uppercase_ticker() -> None:
