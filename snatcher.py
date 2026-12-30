@@ -1,4 +1,6 @@
 import argparse
+import hashlib
+import hmac
 import os
 from datetime import date, timedelta
 from pathlib import Path
@@ -32,17 +34,67 @@ DEFAULT_FALLBACK_TICKERS = [
 ]
 
 
-def get_credentials() -> tuple[str, str]:
-    api_key = os.getenv("ALPACA_API_KEY", "").strip()
-    secret_key = os.getenv("ALPACA_SECRET_KEY", "").strip()
-
+def _get_secret_or_env(name: str) -> str:
+    val = os.getenv(name, "").strip()
+    if val:
+        return val
     try:
-        if not api_key and "ALPACA_API_KEY" in st.secrets:
-            api_key = str(st.secrets["ALPACA_API_KEY"]).strip()
-        if not secret_key and "ALPACA_SECRET_KEY" in st.secrets:
-            secret_key = str(st.secrets["ALPACA_SECRET_KEY"]).strip()
+        if name in st.secrets:
+            return str(st.secrets[name]).strip()
     except Exception:
         pass
+    return ""
+
+
+def _verify_password(entered: str) -> tuple[bool, str]:
+    """Verify against APP_PASSWORD_SHA256 (preferred) or APP_PASSWORD."""
+    expected_hash = _get_secret_or_env("APP_PASSWORD_SHA256").lower()
+    expected_plain = _get_secret_or_env("APP_PASSWORD")
+
+    if expected_hash:
+        entered_hash = hashlib.sha256(entered.encode("utf-8")).hexdigest().lower()
+        return hmac.compare_digest(entered_hash, expected_hash), ""
+
+    if expected_plain:
+        return hmac.compare_digest(entered, expected_plain), ""
+
+    return False, (
+        "No password configured. Set `APP_PASSWORD` or `APP_PASSWORD_SHA256` "
+        "in `.env`, environment variables, or Streamlit Secrets."
+    )
+
+
+def require_password() -> None:
+    """Block access to the app until a valid password is entered."""
+    if st.session_state.get("auth_ok") is True:
+        return
+
+    st.title("🔒 Top Gainers Snatcher")
+    st.caption("Authentication required.")
+
+    with st.form("password_gate", clear_on_submit=False):
+        pwd = st.text_input("Password", type="password", placeholder="Enter password")
+        submitted = st.form_submit_button("Unlock", type="primary")
+
+    if not submitted:
+        st.stop()
+
+    ok, config_err = _verify_password(pwd)
+    if config_err:
+        st.error(config_err)
+        st.stop()
+
+    if ok:
+        st.session_state["auth_ok"] = True
+        st.rerun()
+    else:
+        st.error("Invalid password.")
+        st.stop()
+
+
+def get_credentials() -> tuple[str, str]:
+    api_key = _get_secret_or_env("ALPACA_API_KEY")
+    secret_key = _get_secret_or_env("ALPACA_SECRET_KEY")
 
     if not api_key or not secret_key:
         raise RuntimeError(
@@ -505,14 +557,19 @@ def run_snatcher(args: argparse.Namespace) -> tuple[pd.DataFrame, pd.DataFrame, 
 
 
 # --- Direct Streamlit Entrypoint ---
+require_password()
+
 st.title("🎯 Top Gainers Snatcher")
 st.caption("In-memory scanner discovery (no files saved) with per-ticker skip diagnostics.")
 
 with st.sidebar:
+    if st.button("Lock", use_container_width=True):
+        st.session_state["auth_ok"] = False
+        st.rerun()
     top = st.number_input("Top Most Actives", min_value=5, max_value=100, value=30, step=5)
     min_rvol = st.number_input("Min RVOL", min_value=0.1, max_value=10.0, value=1.25, step=0.05)
     min_volume = st.number_input("Min Option Volume", min_value=1, value=100, step=25)
-    min_vol_oi = st.number_input("Min Vol/OI", min_value=0.1, value=1.5, step=0.25)
+    min_vol_oi = st.number_input("Min Vol/OI", min_value=0.1, max_value=1.5, step=0.25)
     dte_max = st.slider("Max DTE", 7, 180, 45)
     live = st.toggle("Use Live Endpoint", value=False)
     fallback = st.toggle("Fallback Watchlist if Empty", value=True)
