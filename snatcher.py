@@ -329,37 +329,67 @@ def run_snatcher(args: argparse.Namespace, log_fn=print, st_module=None) -> tupl
 
     actives: list[str] = []
     source_used = "most_actives"
-    try:
-        actives = fetch_most_actives(screener, args.top)
-    except Exception as exc:
-        log_fn(f"[warn] MostActives failed: {exc}")
-
-    if not actives and args.fallback_watchlist:
-        actives = list(DEFAULT_FALLBACK_TICKERS)
-        source_used = "fallback_watchlist"
-        log_fn(f"[info] Using fallback watchlist ({len(actives)} tickers).")
-
     diag: dict = {
         "source_used": source_used,
-        "actives_count": len(actives),
+        "actives_count": 0,
         "rvol_fetched": 0,
         "rvol_survivors": [],
         "scored_count": 0,
         "picked": [],
         "errors": [],
+        "status": "OK",
+        "message": "",
     }
 
+    try:
+        actives = fetch_most_actives(screener, args.top)
+    except Exception as exc:
+        msg = f"MostActives request failed: {exc}"
+        diag["errors"].append(msg)
+        log_fn(f"[warn] {msg}")
+
+    if not actives and args.fallback_watchlist:
+        actives = list(DEFAULT_FALLBACK_TICKERS)
+        source_used = "fallback_watchlist"
+        diag["source_used"] = source_used
+        log_fn(f"[info] Using fallback watchlist ({len(actives)} tickers).")
+
+    diag["actives_count"] = len(actives)
     if not actives:
+        diag["status"] = "EMPTY_UNIVERSE"
+        diag["message"] = (
+            "No candidate tickers found from Alpaca Most Actives and fallback watchlist is disabled."
+        )
         return pd.DataFrame(), diag
 
-    rvol_df = fetch_rvol_table(stock_client, actives, lookback_days=args.rvol_lookback)
+    try:
+        rvol_df = fetch_rvol_table(stock_client, actives, lookback_days=args.rvol_lookback)
+    except Exception as exc:
+        msg = f"Stock RVOL fetch failed: {exc}"
+        diag["errors"].append(msg)
+        diag["status"] = "ERROR"
+        diag["message"] = msg
+        log_fn(f"[error] {msg}")
+        return pd.DataFrame(), diag
+
     if rvol_df.empty:
+        diag["status"] = "EMPTY_RVOL"
+        diag["message"] = (
+            f"Fetched {len(actives)} candidates, but no equity bar data was returned to compute RVOL."
+        )
         return pd.DataFrame(), diag
 
     diag["rvol_fetched"] = int(len(rvol_df))
     survivors = rvol_df[rvol_df["rvol"] >= args.min_rvol].sort_values("rvol", ascending=False)
     diag["rvol_survivors"] = survivors["ticker"].tolist()
-    log_fn(f"Most actives ({source_used}): {len(actives)} | RVOL >= {args.min_rvol:.2f}x: {len(survivors)}")
+    log_fn(f"Candidates ({source_used}): {len(actives)} | RVOL >= {args.min_rvol:.2f}x: {len(survivors)}")
+
+    if survivors.empty:
+        diag["status"] = "NO_RVOL_MATCH"
+        diag["message"] = (
+            f"Checked {len(rvol_df)} tickers, but none met RVOL >= {args.min_rvol:.2f}x."
+        )
+        return pd.DataFrame(), diag
 
     rows = []
     for _, row in survivors.iterrows():
@@ -382,6 +412,11 @@ def run_snatcher(args: argparse.Namespace, log_fn=print, st_module=None) -> tupl
 
     diag["scored_count"] = len(rows)
     if not rows:
+        diag["status"] = "NO_OPTIONS_MATCH"
+        diag["message"] = (
+            f"{len(survivors)} tickers passed RVOL, but none passed the options volume/Vol-OI/delta filters."
+            + (f" ({len(diag['errors'])} ticker errors encountered)" if diag["errors"] else "")
+        )
         return pd.DataFrame(), diag
 
     df = pd.DataFrame(rows).sort_values(
@@ -391,6 +426,15 @@ def run_snatcher(args: argparse.Namespace, log_fn=print, st_module=None) -> tupl
     allowed_tiers = {"MATCH", "NEAR_MATCH"} if args.include_near else {"MATCH"}
     picked = df[df["tier"].isin(allowed_tiers)]["ticker"].tolist()
     diag["picked"] = picked
+
+    if not picked:
+        diag["status"] = "NO_TIER_MATCH"
+        diag["message"] = (
+            f"Scored {len(df)} tickers, but 0 reached {'MATCH/NEAR_MATCH' if args.include_near else 'MATCH'}."
+        )
+    else:
+        diag["message"] = f"Found {len(picked)} matching ticker(s): {', '.join(picked)}"
+
     return df, diag
 
 
@@ -419,13 +463,24 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    df, diag = run_snatcher(args, log_fn=print, st_module=None)
+    try:
+        df, diag = run_snatcher(args, log_fn=print, st_module=None)
+    except Exception as exc:
+        print(f"ERROR: Snatcher failed: {exc}")
+        return
+
+    if diag.get("errors"):
+        print(f"\nWarnings/Errors ({len(diag['errors'])}):")
+        for err in diag["errors"]:
+            print(f"  - {err}")
+
     if df.empty:
-        print("No tickers matched.")
+        print(f"\nNothing found [{diag.get('status')}]: {diag.get('message')}")
         print(json.dumps(diag, indent=2))
         return
+
+    print(f"\n{diag.get('message')}")
     print(df.to_string(index=False))
-    print("\nMatched tickers:", ", ".join(diag["picked"]) if diag["picked"] else "None")
 
 
 def run_streamlit_app() -> None:
@@ -474,19 +529,30 @@ def run_streamlit_app() -> None:
         try:
             df, diag = run_snatcher(args, log_fn=logs.append, st_module=st)
         except Exception as exc:
-            st.error(f"Snatcher failed: {exc}")
+            st.error(f"Snatcher error: {exc}")
             return
 
     if logs:
         st.code("\n".join(logs), language="text")
 
+    if diag.get("errors"):
+        st.error(
+            f"Encountered {len(diag['errors'])} error(s) during scan:\n- "
+            + "\n- ".join(diag["errors"][:10])
+        )
+
     if df.empty:
-        st.warning("No tickers matched. Diagnostics:")
-        st.json(diag)
+        st.warning(f"Nothing found ({diag.get('status', 'EMPTY')}): {diag.get('message', 'No matching tickers.')}")
+        with st.expander("Scan Diagnostics", expanded=True):
+            st.json(diag)
         return
 
     picked = diag.get("picked", [])
-    st.success(f"Matched tickers: {', '.join(picked) if picked else 'None'}")
+    if picked:
+        st.success(f"Matched tickers: {', '.join(picked)}")
+    else:
+        st.info(diag.get("message", "Scored tickers are shown below, but none met the target tier."))
+
     st.dataframe(df, use_container_width=True, hide_index=True)
 
 
