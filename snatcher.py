@@ -26,7 +26,7 @@ from alpaca.trading.requests import GetOptionContractsRequest
 ENV_PATH = Path(__file__).with_name(".env")
 load_dotenv(ENV_PATH, override=True)
 
-st.set_page_config(page_title="Top Gainers Snatcher", page_icon="🎯", layout="wide")
+st.set_page_config(page_title="Options Top Gainers Snatcher", page_icon="🎯", layout="wide")
 
 DEFAULT_FALLBACK_TICKERS = [
     "SPY", "QQQ", "IWM", "SMH", "XLF", "NVDA", "TSLA", "AMD",
@@ -69,7 +69,7 @@ def require_password() -> None:
     if st.session_state.get("auth_ok") is True:
         return
 
-    st.title("🎯 Top Gainers Snatcher")
+    st.title("🎯 Options Top Gainers Snatcher")
     st.caption("Authentication required.")
 
     with st.form("password_gate", clear_on_submit=False):
@@ -559,7 +559,7 @@ def run_snatcher(args: argparse.Namespace) -> tuple[pd.DataFrame, pd.DataFrame, 
 # --- Direct Streamlit Entrypoint ---
 require_password()
 
-st.title("🎯 Top Gainers Snatcher")
+st.title("🎯 Options Top Gainers Snatcher")
 st.caption("In-memory scanner discovery (no files saved) with per-ticker skip diagnostics.")
 
 with st.sidebar:
