@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import sys
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -24,12 +25,29 @@ from alpaca.trading.requests import GetOptionContractsRequest
 ENV_PATH = Path(__file__).with_name(".env")
 load_dotenv(ENV_PATH, override=True)
 
+DEFAULT_FALLBACK_TICKERS = [
+    "SPY", "QQQ", "IWM", "SMH", "XLF", "NVDA", "TSLA", "AMD",
+    "AAPL", "MSFT", "META", "AMZN", "PLTR", "SOFI", "COIN", "MSTR",
+]
 
-def get_credentials() -> tuple[str, str]:
+
+def get_credentials(st_module=None) -> tuple[str, str]:
     api_key = os.getenv("ALPACA_API_KEY", "").strip()
     secret_key = os.getenv("ALPACA_SECRET_KEY", "").strip()
+
+    if st_module is not None:
+        try:
+            if not api_key and "ALPACA_API_KEY" in st_module.secrets:
+                api_key = str(st_module.secrets["ALPACA_API_KEY"]).strip()
+            if not secret_key and "ALPACA_SECRET_KEY" in st_module.secrets:
+                secret_key = str(st_module.secrets["ALPACA_SECRET_KEY"]).strip()
+        except Exception:
+            pass
+
     if not api_key or not secret_key:
-        raise RuntimeError("Missing ALPACA_API_KEY or ALPACA_SECRET_KEY in environment/.env.")
+        raise RuntimeError(
+            "Missing ALPACA_API_KEY or ALPACA_SECRET_KEY in .env, environment, or Streamlit Secrets."
+        )
     return api_key, secret_key
 
 
@@ -44,17 +62,26 @@ def classify_quote_quality(bid: float, ask: float, mid: float, spread_pct: float
 
 
 def fetch_most_actives(screener: ScreenerClient, top: int) -> list[str]:
-    resp = screener.get_most_actives(MostActivesRequest(top=top)) #
-    items = getattr(resp, "most_actives", None) or (resp.get("most_actives", []) if isinstance(resp, dict) else [])
-    symbols = []
+    resp = screener.get_most_actives(MostActivesRequest(top=top))
+    items = (
+        getattr(resp, "most_actives", None)
+        or (resp.get("most_actives", []) if isinstance(resp, dict) else [])
+    )
+    symbols: list[str] = []
     for item in items:
-        sym = (item.get("symbol") if isinstance(item, dict) else getattr(item, "symbol", "")).upper().strip()
+        sym = (
+            item.get("symbol") if isinstance(item, dict) else getattr(item, "symbol", "")
+        ).upper().strip()
         if sym and all(ch.isalpha() or ch in ".-" for ch in sym):
             symbols.append(sym)
     return list(dict.fromkeys(symbols))
 
 
-def fetch_rvol_table(stock_client: StockHistoricalDataClient, symbols: list[str], lookback_days: int = 20) -> pd.DataFrame:
+def fetch_rvol_table(
+    stock_client: StockHistoricalDataClient,
+    symbols: list[str],
+    lookback_days: int = 20,
+) -> pd.DataFrame:
     if not symbols:
         return pd.DataFrame()
     end_dt = date.today()
@@ -291,51 +318,51 @@ def score_ticker_options(
     }
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Snatch most-active Alpaca tickers matching the options scanner.")
-    p.add_argument("--top", type=int, default=30, help="Number of Alpaca most-active tickers to fetch")
-    p.add_argument("--paper", action="store_true", default=True, help="Use paper trading endpoint")
-    p.add_argument("--min-rvol", type=float, default=1.25)
-    p.add_argument("--rvol-lookback", type=int, default=20)
-    p.add_argument("--dte-max", type=int, default=45)
-    p.add_argument("--min-volume", type=int, default=100)
-    p.add_argument("--min-vol-oi", type=float, default=1.5)
-    p.add_argument("--max-delta-abs", type=float, default=0.80)
-    p.add_argument("--max-spread-pct", type=float, default=15.0)
-    p.add_argument("--max-wtd-spread-pct", type=float, default=35.0)
-    p.add_argument("--min-good-quote-share", type=float, default=0.50)
-    p.add_argument("--min-contracts", type=int, default=5)
-    p.add_argument("--min-inst-notional", type=float, default=50_000.0)
-    p.add_argument("--yes-notional-floor", type=float, default=250_000.0)
-    p.add_argument("--max-order-dollars", type=float, default=1_000.0)
-    p.add_argument("--include-near", action="store_true", help="Also write NEAR_MATCH tickers to output")
-    p.add_argument("--out-txt", type=Path, default=Path("matching_tickers.txt"))
-    p.add_argument("--out-json", type=Path, default=Path("snatched_tickers.json"))
-    p.add_argument("--out-csv", type=Path, default=Path("snatched_tickers.csv"))
-    return p.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    api_key, secret_key = get_credentials()
+def run_snatcher(args: argparse.Namespace, log_fn=print, st_module=None) -> tuple[pd.DataFrame, dict]:
+    api_key, secret_key = get_credentials(st_module=st_module)
+    use_paper = not args.live
 
     screener = ScreenerClient(api_key=api_key, secret_key=secret_key)
     stock_client = StockHistoricalDataClient(api_key=api_key, secret_key=secret_key)
     opt_client = OptionHistoricalDataClient(api_key=api_key, secret_key=secret_key)
-    trade_client = TradingClient(api_key=api_key, secret_key=secret_key, paper=args.paper)
+    trade_client = TradingClient(api_key=api_key, secret_key=secret_key, paper=use_paper)
 
-    actives = fetch_most_actives(screener, args.top)
+    actives: list[str] = []
+    source_used = "most_actives"
+    try:
+        actives = fetch_most_actives(screener, args.top)
+    except Exception as exc:
+        log_fn(f"[warn] MostActives failed: {exc}")
+
+    if not actives and args.fallback_watchlist:
+        actives = list(DEFAULT_FALLBACK_TICKERS)
+        source_used = "fallback_watchlist"
+        log_fn(f"[info] Using fallback watchlist ({len(actives)} tickers).")
+
+    diag: dict = {
+        "cwd": str(Path.cwd().resolve()),
+        "source_used": source_used,
+        "actives_count": len(actives),
+        "rvol_fetched": 0,
+        "rvol_survivors": [],
+        "scored_count": 0,
+        "picked": [],
+        "errors": [],
+    }
+
     if not actives:
-        print("No most-active tickers returned by Alpaca.")
-        return
+        args.out_json.write_text(json.dumps(diag, indent=2), encoding="utf-8")
+        return pd.DataFrame(), diag
 
     rvol_df = fetch_rvol_table(stock_client, actives, lookback_days=args.rvol_lookback)
     if rvol_df.empty:
-        print("No equity bar data available for RVOL filtering.")
-        return
+        args.out_json.write_text(json.dumps(diag, indent=2), encoding="utf-8")
+        return pd.DataFrame(), diag
 
+    diag["rvol_fetched"] = int(len(rvol_df))
     survivors = rvol_df[rvol_df["rvol"] >= args.min_rvol].sort_values("rvol", ascending=False)
-    print(f"Most actives: {len(actives)} | RVOL >= {args.min_rvol:.2f}x: {len(survivors)}")
+    diag["rvol_survivors"] = survivors["ticker"].tolist()
+    log_fn(f"Most actives ({source_used}): {len(actives)} | RVOL >= {args.min_rvol:.2f}x: {len(survivors)}")
 
     rows = []
     for _, row in survivors.iterrows():
@@ -352,23 +379,146 @@ def main() -> None:
             if res:
                 rows.append(res)
         except Exception as exc:
-            print(f"[skip] {sym}: {exc}")
+            msg = f"{sym}: {exc}"
+            diag["errors"].append(msg)
+            log_fn(f"[skip] {msg}")
 
+    diag["scored_count"] = len(rows)
     if not rows:
-        print("No tickers passed the options scanner gates.")
-        return
+        args.out_json.write_text(json.dumps(diag, indent=2), encoding="utf-8")
+        return pd.DataFrame(), diag
 
-    df = pd.DataFrame(rows).sort_values(["tier", "score", "inst_notional"], ascending=[True, False, False])
-    print(df.to_string(index=False))
+    df = pd.DataFrame(rows).sort_values(
+        ["tier", "score", "inst_notional"], ascending=[True, False, False]
+    ).reset_index(drop=True)
 
     allowed_tiers = {"MATCH", "NEAR_MATCH"} if args.include_near else {"MATCH"}
     picked = df[df["tier"].isin(allowed_tiers)]["ticker"].tolist()
+    diag["picked"] = picked
 
     args.out_txt.write_text("\n".join(picked) + ("\n" if picked else ""), encoding="utf-8")
     args.out_json.write_text(json.dumps(df.to_dict(orient="records"), indent=2), encoding="utf-8")
     df.to_csv(args.out_csv, index=False)
-    print(f"\nSaved {len(picked)} tickers -> {args.out_txt}")
+    log_fn(f"Saved {len(picked)} tickers -> {args.out_txt} | CWD: {Path.cwd().resolve()}")
+    return df, diag
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Snatch most-active Alpaca tickers matching the options scanner.")
+    p.add_argument("--top", type=int, default=30)
+    p.add_argument("--live", action="store_true", help="Use live trading endpoint instead of paper")
+    p.add_argument("--no-fallback", dest="fallback_watchlist", action="store_false", default=True)
+    p.add_argument("--min-rvol", type=float, default=1.25)
+    p.add_argument("--rvol-lookback", type=int, default=20)
+    p.add_argument("--dte-max", type=int, default=45)
+    p.add_argument("--min-volume", type=int, default=100)
+    p.add_argument("--min-vol-oi", type=float, default=1.5)
+    p.add_argument("--max-delta-abs", type=float, default=0.80)
+    p.add_argument("--max-spread-pct", type=float, default=15.0)
+    p.add_argument("--max-wtd-spread-pct", type=float, default=35.0)
+    p.add_argument("--min-good-quote-share", type=float, default=0.50)
+    p.add_argument("--min-contracts", type=int, default=5)
+    p.add_argument("--min-inst-notional", type=float, default=50_000.0)
+    p.add_argument("--yes-notional-floor", type=float, default=250_000.0)
+    p.add_argument("--max-order-dollars", type=float, default=1_000.0)
+    p.add_argument("--include-near", action="store_true")
+    p.add_argument("--out-txt", type=Path, default=Path("matching_tickers.txt"))
+    p.add_argument("--out-json", type=Path, default=Path("snatched_tickers.json"))
+    p.add_argument("--out-csv", type=Path, default=Path("snatched_tickers.csv"))
+    args, _ = p.parse_known_args()
+    return args
+
+
+def main() -> None:
+    args = parse_args()
+    df, diag = run_snatcher(args, log_fn=print, st_module=None)
+    if df.empty:
+        print("No tickers matched. Diagnostics written to", args.out_json)
+        print(json.dumps(diag, indent=2))
+        return
+    print(df.to_string(index=False))
+
+
+def run_streamlit_app() -> None:
+    import streamlit as st
+
+    st.set_page_config(page_title="Ticker Snatcher", page_icon="🎯", layout="wide")
+    st.title("🎯 Ticker Snatcher")
+
+    with st.sidebar:
+        top = st.number_input("Top Most Actives", min_value=5, max_value=100, value=30, step=5)
+        min_rvol = st.number_input("Min RVOL", min_value=0.1, max_value=10.0, value=1.25, step=0.05)
+        min_volume = st.number_input("Min Option Volume", min_value=1, value=100, step=25)
+        min_vol_oi = st.number_input("Min Vol/OI", min_value=0.1, value=1.5, step=0.25)
+        dte_max = st.slider("Max DTE", 7, 180, 45)
+        live = st.toggle("Use Live Endpoint", value=False)
+        fallback = st.toggle("Fallback Watchlist if Empty", value=True)
+        include_near = st.checkbox("Include NEAR_MATCH", value=True)
+        run_clicked = st.button("Run Snatcher", type="primary", use_container_width=True)
+
+    if not run_clicked:
+        st.info("Configure settings in the sidebar and click **Run Snatcher**.")
+        return
+
+    args = argparse.Namespace(
+        top=int(top),
+        live=bool(live),
+        fallback_watchlist=bool(fallback),
+        min_rvol=float(min_rvol),
+        rvol_lookback=20,
+        dte_max=int(dte_max),
+        min_volume=int(min_volume),
+        min_vol_oi=float(min_vol_oi),
+        max_delta_abs=0.80,
+        max_spread_pct=15.0,
+        max_wtd_spread_pct=35.0,
+        min_good_quote_share=0.50,
+        min_contracts=5,
+        min_inst_notional=50_000.0,
+        yes_notional_floor=250_000.0,
+        max_order_dollars=1_000.0,
+        include_near=bool(include_near),
+        out_txt=Path("matching_tickers.txt"),
+        out_json=Path("snatched_tickers.json"),
+        out_csv=Path("snatched_tickers.csv"),
+    )
+
+    logs: list[str] = []
+    with st.spinner("Scanning Alpaca most actives, RVOL, and options chains..."):
+        try:
+            df, diag = run_snatcher(args, log_fn=logs.append, st_module=st)
+        except Exception as exc:
+            st.error(f"Snatcher failed: {exc}")
+            return
+
+    if logs:
+        st.code("\n".join(logs), language="text")
+
+    if df.empty:
+        st.warning("No tickers matched. Diagnostics:")
+        st.json(diag)
+        return
+
+    allowed = {"MATCH", "NEAR_MATCH"} if include_near else {"MATCH"}
+    picked = df[df["tier"].isin(allowed)]["ticker"].tolist()
+    st.success(f"Matched tickers: {', '.join(picked) if picked else 'None'}")
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    st.download_button(
+        "Download matching_tickers.txt",
+        data=("\n".join(picked) + ("\n" if picked else "")).encode("utf-8"),
+        file_name="matching_tickers.txt",
+        mime="text/plain",
+    )
+    st.download_button(
+        "Download snatched_tickers.csv",
+        data=df.to_csv(index=False).encode("utf-8"),
+        file_name="snatched_tickers.csv",
+        mime="text/csv",
+    )
 
 
 if __name__ == "__main__":
     main()
+elif "streamlit" in sys.modules:
+    run_streamlit_app()
