@@ -566,7 +566,7 @@ with st.sidebar:
     if st.button("Lock", use_container_width=True):
         st.session_state["auth_ok"] = False
         st.rerun()
-    top = st.number_input("Top Most Actives", min_value=5, max_value=100, value=30, step=5)
+    top = st.number_input("Top Most Actives", min_value=5, max_value=500, value=30, step=5)
     min_rvol = st.number_input("Min RVOL", min_value=0.1, max_value=10.0, value=1.25, step=0.05)
     min_volume = st.number_input("Min Option Volume", min_value=1, value=100, step=25)
     min_vol_oi = st.number_input("Min Vol/OI", min_value=0.1, max_value=1.5, step=0.25)
