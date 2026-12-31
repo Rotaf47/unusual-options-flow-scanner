@@ -2,7 +2,7 @@ import argparse
 import hashlib
 import hmac
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +32,8 @@ DEFAULT_FALLBACK_TICKERS = [
     "SPY", "QQQ", "IWM", "SMH", "XLF", "NVDA", "TSLA", "AMD",
     "AAPL", "MSFT", "META", "AMZN", "PLTR", "SOFI", "COIN", "MSTR",
 ]
+
+TIER_RANK = {"MATCH": 0, "NEAR_MATCH": 1, "SKIP": 2}
 
 
 def _get_secret_or_env(name: str) -> str:
@@ -133,36 +135,50 @@ def fetch_rvol_table(
     stock_client: StockHistoricalDataClient,
     symbols: list[str],
     lookback_days: int = 20,
+    exclude_incomplete_today: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, str]]:
     skipped_rvol: dict[str, str] = {}
     if not symbols:
         return pd.DataFrame(), skipped_rvol
 
-    end_dt = date.today()
+    now_utc = datetime.now(timezone.utc)
+    today_utc = now_utc.date()
+    end_dt = today_utc
     start_dt = end_dt - timedelta(days=max(lookback_days * 3, 60))
+
     bars_resp = stock_client.get_stock_bars(
         StockBarsRequest(
             symbol_or_symbols=symbols,
             timeframe=TimeFrame.Day,
             start=start_dt.isoformat(),
+            end=end_dt.isoformat(),
         )
     )
     data = getattr(bars_resp, "data", {}) or {}
     rows = []
 
     for sym in symbols:
-        bars = data.get(sym, [])
+        bars = list(data.get(sym, []) or [])
         if not bars:
             skipped_rvol[sym] = "No daily stock bars returned"
             continue
+
+        # Drop today's in-progress bar so partial intraday volume doesn't skew full-day RVOL
+        if exclude_incomplete_today and len(bars) >= 2:
+            last_ts = getattr(bars[-1], "timestamp", None)
+            if last_ts is not None and getattr(last_ts, "date", lambda: None)() == today_utc:
+                bars = bars[:-1]
+
         vols = [float(b.volume) for b in bars if getattr(b, "volume", None) and b.volume > 0]
         if len(vols) < 2:
             skipped_rvol[sym] = f"Insufficient stock bar history (bars={len(vols)})"
             continue
+
         latest_vol = vols[-1]
         prior = vols[:-1][-lookback_days:]
         avg_vol = float(np.mean(prior)) if prior else np.nan
         rvol = (latest_vol / avg_vol) if avg_vol and avg_vol > 0 else np.nan
+
         rows.append(
             {
                 "ticker": sym,
@@ -441,7 +457,12 @@ def run_snatcher(args: argparse.Namespace) -> tuple[pd.DataFrame, pd.DataFrame, 
         return pd.DataFrame(), pd.DataFrame(debug_rows), diag
 
     try:
-        rvol_df, skipped_rvol = fetch_rvol_table(stock_client, actives, lookback_days=args.rvol_lookback)
+        rvol_df, skipped_rvol = fetch_rvol_table(
+            stock_client,
+            actives,
+            lookback_days=args.rvol_lookback,
+            exclude_incomplete_today=args.exclude_incomplete_today,
+        )
     except Exception as exc:
         diag["status"] = "ERROR"
         diag["message"] = f"Stock RVOL fetch failed: {exc}"
@@ -536,9 +557,13 @@ def run_snatcher(args: argparse.Namespace) -> tuple[pd.DataFrame, pd.DataFrame, 
         diag["message"] = f"{len(survivors)} tickers passed RVOL, but none passed options chain/filter checks."
         return pd.DataFrame(), debug_df, diag
 
-    results_df = pd.DataFrame(scored_rows).sort_values(
-        ["tier", "score", "inst_notional"], ascending=[True, False, False]
-    ).reset_index(drop=True)
+    results_df = pd.DataFrame(scored_rows)
+    results_df["_tier_rank"] = results_df["tier"].map(TIER_RANK).fillna(99)
+    results_df = (
+        results_df.sort_values(["_tier_rank", "score", "inst_notional"], ascending=[True, False, False])
+        .drop(columns=["_tier_rank"])
+        .reset_index(drop=True)
+    )
 
     allowed_tiers = {"MATCH", "NEAR_MATCH"} if args.include_near else {"MATCH"}
     picked = results_df[results_df["tier"].isin(allowed_tiers)]["ticker"].tolist()
@@ -569,8 +594,9 @@ with st.sidebar:
     top = st.number_input("Top Most Actives", min_value=5, max_value=500, value=30, step=5)
     min_rvol = st.number_input("Min RVOL", min_value=0.1, max_value=10.0, value=1.25, step=0.05)
     min_volume = st.number_input("Min Option Volume", min_value=1, value=100, step=25)
-    min_vol_oi = st.number_input("Min Vol/OI", min_value=0.1, max_value=1.5, step=0.25)
+    min_vol_oi = st.number_input("Min Vol/OI", min_value=0.1, max_value=1.5, value=0.25, step=0.25)
     dte_max = st.slider("Max DTE", 7, 180, 45)
+    exclude_incomplete_today = st.toggle("Exclude Incomplete Today Bar", value=True)
     live = st.toggle("Use Live Endpoint", value=False)
     fallback = st.toggle("Fallback Watchlist if Empty", value=True)
     include_near = st.checkbox("Include NEAR_MATCH", value=True)
@@ -584,6 +610,7 @@ args = argparse.Namespace(
     top=int(top),
     live=bool(live),
     fallback_watchlist=bool(fallback),
+    exclude_incomplete_today=bool(exclude_incomplete_today),
     min_rvol=float(min_rvol),
     rvol_lookback=20,
     dte_max=int(dte_max),
